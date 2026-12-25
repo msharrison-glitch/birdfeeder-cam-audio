@@ -5,3 +5,6 @@ snapshots/
 birdfeeder.log
 __pycache__/
 .DS_Store
+audio/
+model/birdnet/
+record_dawn.sh
