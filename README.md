@@ -1,8 +1,35 @@
-# Bird feeder logger
+# Bird feeder camera: visits, species and birdsong
 
-Watches a eufy garden camera's RTSP stream, spots movement in a box around
-the feeders, identifies the bird with Google's AIY birds model (on the Mac, no
-cloud), and logs one row per visit with a close-up, in `birds.db`.
+A garden bird feeder logger for any IP camera that streams over RTSP (or anything
+else ffmpeg can open). It watches the feeder and the ground beneath it, names each
+visitor with on-device models, keeps a close-up of every visit, and serves a small
+web page of the day's sightings. Everything runs locally: no cloud service, no
+account, and no picture leaves the machine.
+
+- **Visits:** motion in a box around the feeders becomes one row per visit in SQLite,
+  with a close-up and the full frame.
+- **Birds:** Google's AIY birds model, limited to a list of UK garden species.
+- **Other animals:** MobileNet V2 names cats, squirrels and rats when it is sure.
+- **Ground and night:** a second box covers the lawn below; in the infrared picture
+  at night both boxes log "Night movement" with a picture.
+- **Phone alerts (optional):** an ntfy push for chosen species (a robin, say), the
+  first sighting of anything each day, and movement at night.
+- **Birdsong (experimental):** BirdNET identifies species from the camera's microphone.
+
+**Cameras.** Built and tested with a eufy floodlight camera (enable RTSP in the eufy
+app), but nothing is eufy-specific: any stream ffmpeg reads will do. Frames are
+scaled to 1920x1080, so the box coordinates are in that frame; a camera that is not
+16:9 is stretched, so place the boxes with `--zone-check`. Night detection assumes
+the infrared picture is grey, as it is on most cameras. Birdsong needs the stream
+to carry audio.
+
+**Platform.** Developed on macOS with Python 3.9. `run.sh` uses macOS's `caffeinate`
+to stop the Mac sleeping; on Linux run `python birdfeeder.py` directly.
+
+**Adapting it.** The species list (`COMMON`) and the animal list (`ANIMAL_CLASSES`)
+at the top of `birdfeeder.py` are for one UK garden: edit them for yours.
+
+## Running it
 
     ./run.sh                     # start (keeps the Mac awake; lid open, on power). Ctrl+C stops.
     open http://127.0.0.1:8100   # today's visits; click a picture for the full frame

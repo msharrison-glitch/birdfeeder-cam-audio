@@ -41,9 +41,18 @@ def birdnet_week(day):
     return (day.month - 1) * 4 + min(4, (day.day - 1) // 7 + 1)
 
 
+def ffmpeg():
+    """ffmpeg from PATH, else Homebrew's (a cron or nohup shell may lack it on PATH)."""
+    import shutil
+    for c in (shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if c and os.path.exists(c):
+            return c
+    sys.exit("ffmpeg not found")
+
+
 def read_audio(path):
     """Mono float32 at 48 kHz, via ffmpeg (copes with a file still being written)."""
-    out = subprocess.run(["/opt/homebrew/bin/ffmpeg", "-v", "error", "-i", path, "-ac", "1",
+    out = subprocess.run([ffmpeg(), "-v", "error", "-i", path, "-ac", "1",
                           "-ar", str(RATE), "-f", "f32le", "-"], capture_output=True, check=True)
     return np.frombuffer(out.stdout, np.float32)
 
