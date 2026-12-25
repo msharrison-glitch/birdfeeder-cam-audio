@@ -104,7 +104,7 @@ def test_low_confidence_is_unknown():
     v = bf.Visits(db, lambda img: ("Turdus merula", 22, 60), 6, 40, tmp, Clock(), min_frames=1)
     v.feed(scene(), (1000, 500, 1030, 530))
     row = v.close()
-    assert row[3] == "Unknown bird" and row[4] == "Turdus merula", row
+    assert row[3] == "Unknown" and row[4] == "Turdus merula", row
 
 
 def test_flicker_is_not_a_visit():
@@ -136,6 +136,80 @@ def test_only_uk_species_answered():
     s[ids["background"]] = 5
     assert bf.best_label(s, names, bf.COMMON) == ("Columba palumbus", 20.0, 5.0)
     assert set(bf.COMMON) <= set(names.values()), set(bf.COMMON) - set(names.values())
+
+
+def test_unsure_bird_but_sure_squirrel_is_logged_as_squirrel():
+    tmp = tempfile.mkdtemp()
+    db = bf.open_db(os.path.join(tmp, "t.db"))
+    v = bf.Visits(db, lambda img: ("Passer domesticus", 12, 30), 6, 40, tmp, Clock(),
+                  animal=lambda img: ("Squirrel (or rabbit)", 62), animal_min_score=30)
+    for _ in range(3):
+        v.feed(scene(), (1000, 500, 1030, 530))
+    row = v.close()
+    assert row[3:6] == ("Squirrel (or rabbit)", "Squirrel (or rabbit)", 62), row
+
+
+def test_sure_mammal_beats_a_middling_bird():
+    # 25 Dec 10:06: the squirrel was "feral pigeon 48%" and "rabbit 56%".
+    tmp = tempfile.mkdtemp()
+    db = bf.open_db(os.path.join(tmp, "t.db"))
+    v = bf.Visits(db, lambda img: ("Columba livia", 48, 0), 6, 40, tmp, Clock(),
+                  animal=lambda img: ("Squirrel (or rabbit)", 56))
+    for _ in range(3):
+        v.feed(scene(), (1000, 500, 1030, 530))
+    assert v.close()[3] == "Squirrel (or rabbit)"
+    # ...but the 10:04 great tit (bird 48%, animal 7%) stays a bird.
+    v = bf.Visits(db, lambda img: ("Parus major", 48, 0), 6, 40, tmp, Clock(),
+                  animal=lambda img: ("Dog", 7))
+    for _ in range(3):
+        v.feed(scene(), (1000, 500, 1030, 530))
+    assert v.close()[3] == "Great tit"
+
+
+def test_confident_bird_beats_animal_and_weak_animal_is_unknown():
+    tmp = tempfile.mkdtemp()
+    db = bf.open_db(os.path.join(tmp, "t.db"))
+    v = bf.Visits(db, lambda img: ("Erithacus rubecula", 55, 0), 6, 40, tmp, Clock(),
+                  animal=lambda img: ("Cat", 45))   # under ANIMAL_SURE
+    for _ in range(3):
+        v.feed(scene(), (1000, 500, 1030, 530))
+    assert v.close()[3] == "Robin"
+    v = bf.Visits(db, lambda img: ("Erithacus rubecula", 10, 0), 6, 40, tmp, Clock(),
+                  animal=lambda img: ("Cat", 20))
+    for _ in range(3):
+        v.feed(scene(), (1000, 500, 1030, 530))
+    assert v.close()[3] == "Unknown"
+
+
+def test_animal_classes_add_up():
+    logits = np.zeros(1001)
+    logits[152:270] = 2.0                        # spread over every dog breed
+    logits[363] = 4.0                            # one strong badger class
+    name, score = bf.best_animal(logits)
+    assert name == "Dog" and score > 40, (name, score)   # 118 x e^2 beats one e^4
+    assert all(0 < k < 1001 for k in bf.ANIMAL_CLASSES)
+    logits = np.zeros(1001)
+    logits[[331, 336]] = 5.0                     # rabbit and squirrel pool together
+    assert bf.best_animal(logits)[0] == "Squirrel (or rabbit)"
+
+
+def test_robin_push_once_per_cooldown_and_not_when_unsure():
+    import threading
+    sent, clock = [], Clock()
+    n = bf.Notifier("topic", "https://ntfy.example", ["Erithacus rubecula"], 1800, clock,
+                    post=lambda t, b: sent.append((t, b)))
+    robin = ("2026-12-25T10:30:00", 12.0, 30, "Robin", "Erithacus rubecula", 61.0)
+    assert n(robin)
+    assert not n(robin)                                        # within 30 min
+    assert not n(robin[:3] + ("Unknown",) + robin[4:])         # unsure: never
+    assert not n(robin[:3] + ("Blue tit", "Cyanistes caeruleus", 70.0))
+    clock.t += 1801
+    assert n(robin)
+    for th in threading.enumerate():
+        if th is not threading.current_thread() and th.daemon:
+            th.join(1)
+    assert sent[0] == ("Robin spotted", "Robin at the feeder, 10:30, 12s, 61% sure"), sent
+    assert not bf.Notifier("", "https://ntfy.example", ["Erithacus rubecula"], 0)(robin)
 
 
 def test_page_renders_and_escapes():

@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from datetime import datetime
 from html import escape
 
@@ -40,8 +41,12 @@ DEFAULTS = {
     "MAX_FRACTION": "0.35",       # more of the box than this changed at once = light/wind, not a bird
     "END_AFTER": "6",             # seconds without motion that end a visit
     "MIN_SCORE": "40",            # % below which a visit is logged as "unknown bird"
+    "ANIMAL_MIN_SCORE": "30",     # % the general model needs to name a non-bird animal
+    "ANIMAL_SURE": "50",          # % at which a mammal beats any less confident bird answer
     "MIN_FRAMES": "3",            # frames with motion needed to log a visit (fewer = flicker)
     "PORT": "8100",
+    "NOTIFY_SPECIES": "Erithacus rubecula",  # comma-separated; a phone push via ntfy when seen
+    "NOTIFY_COOLDOWN_MIN": "30",  # at most one push per species in this many minutes
 }
 
 # The model's labels are scientific names; these are the UK garden regulars, and the
@@ -68,6 +73,22 @@ COMMON = {
     "Regulus regulus": "Goldcrest", "Accipiter nisus": "Sparrowhawk",
     "Psittacula krameri": "Ring-necked parakeet", "Emberiza citrinella": "Yellowhammer",
     "Carduelis cannabina": "Linnet", "Phylloscopus collybita": "Chiffchaff",
+}
+
+# Non-bird garden animals, from MobileNet V2's ImageNet classes. Indices are into
+# its 1001 outputs (0 = background, so ImageNet class N is N+1). Several classes
+# can map to one animal (every dog breed, every cat); their probabilities add up.
+ANIMAL_CLASSES = {
+    **{i: "Dog" for i in range(152, 270)},          # 118 dog breeds
+    278: "Fox", 279: "Fox", 280: "Fox", 281: "Fox",  # red, kit, Arctic, grey fox
+    282: "Cat", 283: "Cat", 284: "Cat", 285: "Cat", 286: "Cat",
+    # At this distance the model cannot tell a squirrel from a rabbit (25 Dec: the
+    # squirrel came out "rabbit 56%"), and here it is nearly always the squirrel.
+    331: "Squirrel (or rabbit)", 332: "Squirrel (or rabbit)", 333: "Squirrel (or rabbit)",
+    336: "Squirrel (or rabbit)",                     # "fox squirrel"; wood rabbit, hare, Angora
+    335: "Hedgehog",                                 # "porcupine, hedgehog"
+    357: "Weasel or stoat", 358: "Mink", 359: "Polecat", 361: "Otter",
+    363: "Badger",
 }
 
 
@@ -244,14 +265,84 @@ def best_label(scores, names, allowed):
     return names[best], round(float(scores[best]), 1), round(background, 1)
 
 
+class AnimalClassifier:
+    """Google's MobileNet V2 (ImageNet), used only to name non-bird animals."""
+
+    def __init__(self, path=os.path.join(HERE, "model", "mobilenet_v2_1.0_224_quant.tflite")):
+        from ai_edge_litert.interpreter import Interpreter
+        self.it = Interpreter(model_path=path)
+        self.it.allocate_tensors()
+        self.inp = self.it.get_input_details()[0]
+        self.out = self.it.get_output_details()[0]
+
+    def __call__(self, image):
+        h, w = self.inp["shape"][1:3]
+        x = np.asarray(image.convert("RGB").resize((w, h)), dtype=np.uint8)[None]
+        self.it.set_tensor(self.inp["index"], x)
+        self.it.invoke()
+        scale, zero = self.out["quantization"]
+        logits = (self.it.get_tensor(self.out["index"])[0].astype(float) - zero) * scale
+        return best_animal(logits)
+
+
+def best_animal(logits):
+    """(animal, % summed over its classes) for the likeliest garden animal."""
+    p = np.exp(logits - logits.max())
+    p /= p.sum()
+    totals = {}
+    for k, name in ANIMAL_CLASSES.items():
+        if k < len(p):
+            totals[name] = totals.get(name, 0.0) + float(p[k])
+    name = max(totals, key=totals.get)
+    return name, round(totals[name] * 100, 1)
+
+
+# ---------------------------------------------------------------- phone
+
+class Notifier:
+    """ntfy push when a wanted species is logged (NTFY_TOPIC in .env; unset = off).
+    Text only: no picture leaves the Mac. Sent on a thread so the stream never waits."""
+
+    def __init__(self, topic, server, species, cooldown_s, clock=time.time, post=None):
+        self.topic, self.server = topic, server.rstrip("/")
+        self.species, self.cooldown_s, self.clock = set(species), cooldown_s, clock
+        self.last = {}
+        self.post = post or self._post
+
+    def __call__(self, row):
+        start, seconds, frames, label, species, score = row[:6]
+        if not self.topic or species not in self.species or label == "Unknown":
+            return False
+        now = self.clock()
+        if now - self.last.get(species, -1e18) < self.cooldown_s:
+            return False
+        self.last[species] = now
+        body = f"{label} at the feeder, {start[11:16]}, {seconds:.0f}s, {score:.0f}% sure"
+        threading.Thread(target=self.post, args=(f"{label} spotted", body), daemon=True).start()
+        return True
+
+    def _post(self, title, body):
+        try:
+            req = urllib.request.Request(f"{self.server}/{self.topic}", data=body.encode(),
+                                         headers={"Title": title, "Tags": "bird",
+                                                  "User-Agent": "birdfeeder/1.0"})
+            urllib.request.urlopen(req, timeout=15).close()
+            log(f"pushed: {title}")
+        except Exception as e:
+            log(f"push failed: {type(e).__name__}")   # never the URL: it holds the topic
+
+
 # ---------------------------------------------------------------- visits
 
 class Visits:
     """Turns per-frame motion into one record per visit."""
 
-    def __init__(self, db, classify, end_after, min_score, snapdir, clock=time.time, min_frames=3):
+    def __init__(self, db, classify, end_after, min_score, snapdir, clock=time.time, min_frames=3,
+                 animal=None, animal_min_score=30, animal_sure=50, on_visit=None):
         self.db, self.classify = db, classify
+        self.on_visit = on_visit
         self.min_frames = min_frames
+        self.animal, self.animal_min_score, self.animal_sure = animal, animal_min_score, animal_sure
         self.end_after, self.min_score = end_after, min_score
         self.snapdir, self.clock = snapdir, clock
         self.cur = None
@@ -262,13 +353,19 @@ class Visits:
             crop = square_crop(frame, box)
             name, score, background = self.classify(crop)
             if self.cur is None:
-                self.cur = {"start": now, "frames": 0, "votes": {}, "peak": {}}
+                self.cur = {"start": now, "frames": 0, "votes": {}, "peak": {},
+                            "avotes": {}, "apeak": {}}
             v = self.cur
             v["last"] = now
             v["frames"] += 1
             v["votes"][name] = v["votes"].get(name, 0) + score
             if name not in v["peak"] or score > v["peak"][name][0]:
                 v["peak"][name] = (score, background, crop, frame.copy(), box)
+            if self.animal is not None:
+                aname, ascore = self.animal(crop)
+                v["avotes"][aname] = v["avotes"].get(aname, 0) + ascore
+                if aname not in v["apeak"] or ascore > v["apeak"][aname][0]:
+                    v["apeak"][aname] = (ascore, background, crop, frame.copy(), box)
         elif self.cur is not None and now - self.cur["last"] >= self.end_after:
             self.close()
 
@@ -280,7 +377,23 @@ class Visits:
         # so one lucky frame cannot decide it; its best frame supplies the pictures.
         species = max(v["votes"], key=v["votes"].get)
         best_score, background, crop, frame, box = v["peak"][species]
-        label = COMMON.get(species, species) if best_score >= self.min_score else "Unknown bird"
+        animal, ascore = None, 0.0
+        if v["avotes"]:
+            animal = max(v["avotes"], key=v["avotes"].get)
+            ascore = v["apeak"][animal][0]
+        # A sure mammal wins first: the bird model only knows birds, so it named the
+        # squirrel "feral pigeon 48%" while the general model said mammal at 56%.
+        if animal and ascore >= self.animal_sure and ascore > best_score:
+            use_animal = True
+        elif best_score >= self.min_score:
+            use_animal = False
+        else:
+            use_animal = bool(animal) and ascore >= self.animal_min_score
+        if use_animal:
+            label = species = animal
+            best_score, background, crop, frame, box = v["apeak"][animal]
+        else:
+            label = COMMON.get(species, species) if best_score >= self.min_score else "Unknown"
         stamp = datetime.fromtimestamp(v["start"]).strftime("%Y%m%d-%H%M%S")
         day = stamp[:8]
         os.makedirs(os.path.join(self.snapdir, day), exist_ok=True)
@@ -298,6 +411,8 @@ class Visits:
         self.db.commit()
         log(f"visit {row[0]} {row[1]:.0f}s {label} ({species} {best_score:.0f}%,"
             f" background {background:.0f}%)")
+        if self.on_visit is not None:
+            self.on_visit(row)
         return row
 
 
@@ -406,7 +521,13 @@ def main():
     serve(db, snapdir, int(cfg["PORT"]))
     motion = Motion(zone, float(cfg["DIFF"]), int(cfg["MIN_PIXELS"]), float(cfg["MAX_FRACTION"]))
     visits = Visits(db, Classifier(), float(cfg["END_AFTER"]), float(cfg["MIN_SCORE"]), snapdir,
-                    min_frames=int(cfg["MIN_FRAMES"]))
+                    min_frames=int(cfg["MIN_FRAMES"]), animal=AnimalClassifier(),
+                    animal_min_score=float(cfg["ANIMAL_MIN_SCORE"]),
+                    animal_sure=float(cfg["ANIMAL_SURE"]),
+                    on_visit=Notifier(cfg.get("NTFY_TOPIC", ""),
+                                      cfg.get("NTFY_SERVER") or "https://ntfy.sh",
+                                      [x.strip() for x in cfg["NOTIFY_SPECIES"].split(",") if x.strip()],
+                                      float(cfg["NOTIFY_COOLDOWN_MIN"]) * 60))
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     night = None
     try:

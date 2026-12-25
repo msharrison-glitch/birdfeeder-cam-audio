@@ -10,11 +10,14 @@ cloud), and logs one row per visit with a close-up, in `birds.db`.
     .venv/bin/python test_birdfeeder.py           # offline tests
 
 Settings live in `.env` (gitignored): `RTSP_URL`, and optionally `ZONE`, `FPS`,
-`DIFF`, `MIN_PIXELS`, `MAX_FRACTION`, `END_AFTER`, `MIN_SCORE`, `PORT` (see the
+`DIFF`, `MIN_PIXELS`, `MAX_FRACTION`, `END_AFTER`, `MIN_SCORE`, `PORT`, and `NTFY_TOPIC`
+(+ `NOTIFY_SPECIES`, `NOTIFY_COOLDOWN_MIN`) for a phone push when a robin is seen (see the
 defaults at the top of `birdfeeder.py`).
 
 Night (infrared, grey picture) is skipped. Visits below `MIN_SCORE`% confidence
-are logged as "Unknown bird" with the model's best guess alongside.
+are logged as "Unknown" with the model's best guess alongside, unless Google's general
+MobileNet V2 model names a garden animal (squirrel, cat, fox, dog, rabbit, hedgehog,
+badger...) at ANIMAL_MIN_SCORE or more.
 
 Setup: `brew install ffmpeg`; `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`;
 model from Kaggle `google/aiy/tfLite/vision-classifier-birds-v1` -> `model/aiy_birds_v1.tflite`,
