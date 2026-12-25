@@ -68,6 +68,9 @@ unzipped into `model/birdnet/` (not included here: CC BY-NC-SA 4.0).
 
 ## Models and credits
 
+The code is MIT-licensed (see LICENSE); the model files are not covered by it.
+
+
 - AIY birds V1 (Google), Apache 2.0, from Kaggle.
 - MobileNet V2 1.0 224 quant (Google, TensorFlow), Apache 2.0.
 - BirdNET 2.4 (K. Lisa Yang Center for Conservation Bioacoustics, Cornell Lab of
