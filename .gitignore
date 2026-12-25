@@ -1,0 +1,7 @@
+.venv/
+.env
+snapshots/
+*.db
+birdfeeder.log
+__pycache__/
+.DS_Store

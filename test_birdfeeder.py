@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Offline checks: no camera, no network.  Run: .venv/bin/python test_birdfeeder.py"""
+import os
+import tempfile
+
+import numpy as np
+
+import birdfeeder as bf
+
+ZONE = (860, 440, 1240, 720)
+
+
+def scene(seed=0):
+    rng = np.random.default_rng(seed)
+    base = np.zeros((bf.H, bf.W, 3), np.uint8)
+    base[..., 0], base[..., 1], base[..., 2] = 90, 130, 70        # greenish, in colour
+    return np.clip(base + rng.integers(-4, 5, base.shape), 0, 255).astype(np.uint8)
+
+
+def with_bird(frame, x, y, size=30):
+    f = frame.copy()
+    f[y:y + size, x:x + size] = (200, 60, 40)
+    return f
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1_766_570_000.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_night_detection():
+    grey = np.full((bf.H, bf.W, 3), 120, np.uint8)
+    assert bf.is_night(grey)
+    assert not bf.is_night(scene())
+
+
+def test_motion_finds_bird_inside_zone_only():
+    m = bf.Motion(ZONE, 28, 150, 0.35)
+    bg = scene()
+    assert m(bg) is None                       # first frame primes the background
+    assert m(bg) is None                       # nothing changed
+    box = m(with_bird(bg, 1000, 500))
+    assert box is not None
+    x1, y1, x2, y2 = box
+    assert 995 <= x1 <= 1005 and 495 <= y1 <= 505 and 1025 <= x2 <= 1035, box
+    m2 = bf.Motion(ZONE, 28, 150, 0.35)
+    m2(bg)
+    assert m2(with_bird(bg, 200, 200)) is None   # outside the box
+
+
+def test_whole_box_change_is_not_a_bird():
+    m = bf.Motion(ZONE, 28, 150, 0.35)
+    bg = scene()
+    m(bg)
+    assert m(np.clip(bg.astype(int) + 60, 0, 255).astype(np.uint8)) is None
+
+
+def test_tiny_speck_ignored():
+    m = bf.Motion(ZONE, 28, 150, 0.35)
+    bg = scene()
+    m(bg)
+    assert m(with_bird(bg, 1000, 500, size=6)) is None
+
+
+def test_square_crop_stays_in_frame():
+    f = scene()
+    for box in [(0, 0, 10, 10), (1910, 1070, 1920, 1080), (1000, 500, 1030, 530)]:
+        c = bf.square_crop(f, box)
+        assert c.size[0] == c.size[1] >= 72, c.size
+
+
+def test_visit_lifecycle_and_majority_species():
+    tmp = tempfile.mkdtemp()
+    db = bf.open_db(os.path.join(tmp, "t.db"))
+    answers = iter([("Cyanistes caeruleus", 70, 5), ("Parus major", 80, 5),
+                    ("Cyanistes caeruleus", 65, 5)])
+    clock = Clock()
+    v = bf.Visits(db, lambda img: next(answers), end_after=6, min_score=40,
+                  snapdir=tmp, clock=clock)
+    f = with_bird(scene(), 1000, 500)
+    for _ in range(3):
+        v.feed(f, (1000, 500, 1030, 530))
+        clock.t += 0.33
+    clock.t += 3
+    v.feed(f, None)
+    assert v.cur is not None                    # not yet END_AFTER seconds
+    clock.t += 4
+    v.feed(f, None)
+    assert v.cur is None
+    rows = db.execute("SELECT label, species, score, frames, crop, full FROM visits").fetchall()
+    assert len(rows) == 1, rows
+    label, species, score, frames, crop, full = rows[0]
+    # Blue tit wins on total (135 vs 80) despite great tit's single best frame.
+    assert (label, species, score, frames) == ("Blue tit", "Cyanistes caeruleus", 70, 3), rows
+    assert os.path.isfile(os.path.join(tmp, crop)) and os.path.isfile(os.path.join(tmp, full))
+
+
+def test_low_confidence_is_unknown():
+    tmp = tempfile.mkdtemp()
+    db = bf.open_db(os.path.join(tmp, "t.db"))
+    v = bf.Visits(db, lambda img: ("Turdus merula", 22, 60), 6, 40, tmp, Clock(), min_frames=1)
+    v.feed(scene(), (1000, 500, 1030, 530))
+    row = v.close()
+    assert row[3] == "Unknown bird" and row[4] == "Turdus merula", row
+
+
+def test_flicker_is_not_a_visit():
+    tmp = tempfile.mkdtemp()
+    db = bf.open_db(os.path.join(tmp, "t.db"))
+    v = bf.Visits(db, lambda img: ("Turdus merula", 80, 0), 6, 40, tmp, Clock())
+    for _ in range(2):
+        v.feed(scene(), (1000, 500, 1030, 530))
+    assert v.close() is None
+    assert db.execute("SELECT count(*) FROM visits").fetchone()[0] == 0
+
+
+def test_motion_box_is_the_bird_not_the_twigs():
+    m = bf.Motion(ZONE, 28, 150, 0.35)
+    bg = scene()
+    m(bg)
+    f = with_bird(bg, 1000, 500)
+    f[650:653, 880:1080] = (20, 20, 20)        # a thin twig moving elsewhere in the box
+    x1, y1, x2, y2 = m(f)
+    assert 995 <= x1 <= 1005 and 495 <= y1 <= 505 and x2 <= 1035 and y2 <= 535, (x1, y1, x2, y2)
+
+
+def test_only_uk_species_answered():
+    import csv
+    names = {int(r["id"]): r["name"] for r in csv.DictReader(open(os.path.join(bf.HERE, "model", "labels.csv")))}
+    ids = {v: k for k, v in names.items()}
+    s = np.zeros(max(names) + 1)
+    s[ids["Zenaida macroura"]], s[ids["Columba palumbus"]] = 48, 20
+    s[ids["background"]] = 5
+    assert bf.best_label(s, names, bf.COMMON) == ("Columba palumbus", 20.0, 5.0)
+    assert set(bf.COMMON) <= set(names.values()), set(bf.COMMON) - set(names.values())
+
+
+def test_page_renders_and_escapes():
+    tmp = tempfile.mkdtemp()
+    db = bf.open_db(os.path.join(tmp, "t.db"))
+    db.execute("INSERT INTO visits (start, seconds, frames, label, species, score, background,"
+               " crop, full) VALUES ('2026-12-25T08:01:02', 4, 9, '<b>x', 'Sp', 50, 3,"
+               " 'a.jpg', 'b.jpg')")
+    html = bf.render_page(db, "2026-12-25")
+    assert "Feeder visits, 2026-12-25: 1" in html and "&lt;b&gt;x" in html and "<b>x" not in html
+
+
+def test_redact():
+    assert bf.redact("rtsp://user:secret@1.2.3.4:554/live0 fail") == "rtsp://***@1.2.3.4:554/live0 fail"
+
+
+if __name__ == "__main__":
+    n = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            n += 1
+            print("ok", name)
+    print(f"{n} passed")
