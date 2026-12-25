@@ -16,8 +16,8 @@ defaults at the top of `birdfeeder.py`).
 
 Night (infrared, grey picture) is skipped. Visits below `MIN_SCORE`% confidence
 are logged as "Unknown" with the model's best guess alongside, unless Google's general
-MobileNet V2 model names a garden animal (squirrel, cat, fox, dog, rabbit, hedgehog,
-badger...) at ANIMAL_MIN_SCORE or more.
+MobileNet V2 model names one of this garden's animals (cat, squirrel, or "rat or mouse";
+ImageNet has no rat class, so that one is a guess) at ANIMAL_SURE (50%) or more.
 
 Setup: `brew install ffmpeg`; `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`;
 model from Kaggle `google/aiy/tfLite/vision-classifier-birds-v1` -> `model/aiy_birds_v1.tflite`,

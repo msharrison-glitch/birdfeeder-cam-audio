@@ -41,12 +41,12 @@ DEFAULTS = {
     "MAX_FRACTION": "0.35",       # more of the box than this changed at once = light/wind, not a bird
     "END_AFTER": "6",             # seconds without motion that end a visit
     "MIN_SCORE": "40",            # % below which a visit is logged as "unknown bird"
-    "ANIMAL_MIN_SCORE": "30",     # % the general model needs to name a non-bird animal
-    "ANIMAL_SURE": "50",          # % at which a mammal beats any less confident bird answer
+    "ANIMAL_SURE": "50",          # % the general model needs to name a mammal (and beat the bird answer)
     "MIN_FRAMES": "3",            # frames with motion needed to log a visit (fewer = flicker)
     "PORT": "8100",
     "NOTIFY_SPECIES": "Erithacus rubecula",  # comma-separated; a phone push via ntfy when seen
     "NOTIFY_COOLDOWN_MIN": "30",  # at most one push per species in this many minutes
+    "NOTIFY_NEW": "1",            # also push the first named sighting of anything each day
 }
 
 # The model's labels are scientific names; these are the UK garden regulars, and the
@@ -75,20 +75,18 @@ COMMON = {
     "Carduelis cannabina": "Linnet", "Phylloscopus collybita": "Chiffchaff",
 }
 
-# Non-bird garden animals, from MobileNet V2's ImageNet classes. Indices are into
-# its 1001 outputs (0 = background, so ImageNet class N is N+1). Several classes
-# can map to one animal (every dog breed, every cat); their probabilities add up.
+# Non-bird animals in THIS garden (owner, 25 Dec: vermin, cats, squirrels, birds),
+# from MobileNet V2's ImageNet classes. Indices are into its 1001 outputs
+# (0 = background, so ImageNet class N is N+1). Several classes pool into one name.
+# Not listed: dogs (118 pooled breeds made every blur a "dog"), foxes, badgers...
+# ImageNet has NO rat or (animal) mouse class; the nearest small rodents stand in,
+# and rats come at night, which is not watched.
 ANIMAL_CLASSES = {
-    **{i: "Dog" for i in range(152, 270)},          # 118 dog breeds
-    278: "Fox", 279: "Fox", 280: "Fox", 281: "Fox",  # red, kit, Arctic, grey fox
-    282: "Cat", 283: "Cat", 284: "Cat", 285: "Cat", 286: "Cat",
-    # At this distance the model cannot tell a squirrel from a rabbit (25 Dec: the
-    # squirrel came out "rabbit 56%"), and here it is nearly always the squirrel.
-    331: "Squirrel (or rabbit)", 332: "Squirrel (or rabbit)", 333: "Squirrel (or rabbit)",
-    336: "Squirrel (or rabbit)",                     # "fox squirrel"; wood rabbit, hare, Angora
-    335: "Hedgehog",                                 # "porcupine, hedgehog"
-    357: "Weasel or stoat", 358: "Mink", 359: "Polecat", 361: "Otter",
-    363: "Badger",
+    282: "Cat", 283: "Cat", 284: "Cat", 285: "Cat", 286: "Cat",  # tabby, tiger, Persian, Siamese, Egyptian
+    # No rabbits here, and at this distance the model calls the squirrel "rabbit"
+    # (25 Dec 10:06: rabbit 56%), so rabbit and hare count as squirrel.
+    336: "Squirrel", 331: "Squirrel", 332: "Squirrel", 333: "Squirrel",
+    334: "Rat or mouse", 339: "Rat or mouse",                     # hamster, guinea pig
 }
 
 
@@ -300,25 +298,38 @@ def best_animal(logits):
 # ---------------------------------------------------------------- phone
 
 class Notifier:
-    """ntfy push when a wanted species is logged (NTFY_TOPIC in .env; unset = off).
-    Text only: no picture leaves the Mac. Sent on a thread so the stream never waits."""
+    """ntfy push (NTFY_TOPIC in .env; unset = off) when a wanted species is logged
+    (once per cooldown), and for the first named sighting of anything each day.
+    Never for "Unknown". Text only: no picture leaves the Mac. Sent on a thread so
+    the stream never waits."""
 
-    def __init__(self, topic, server, species, cooldown_s, clock=time.time, post=None):
+    def __init__(self, topic, server, species, cooldown_s, clock=time.time, post=None,
+                 new_today=False):
         self.topic, self.server = topic, server.rstrip("/")
         self.species, self.cooldown_s, self.clock = set(species), cooldown_s, clock
+        self.new_today = new_today
         self.last = {}
+        self.seen = set()          # (day, label) already announced; resets on restart
         self.post = post or self._post
 
     def __call__(self, row):
         start, seconds, frames, label, species, score = row[:6]
-        if not self.topic or species not in self.species or label == "Unknown":
+        if not self.topic or label == "Unknown":
             return False
-        now = self.clock()
-        if now - self.last.get(species, -1e18) < self.cooldown_s:
-            return False
-        self.last[species] = now
         body = f"{label} at the feeder, {start[11:16]}, {seconds:.0f}s, {score:.0f}% sure"
-        threading.Thread(target=self.post, args=(f"{label} spotted", body), daemon=True).start()
+        first = (start[:10], label) not in self.seen
+        self.seen.add((start[:10], label))
+        if species in self.species:
+            now = self.clock()
+            if now - self.last.get(species, -1e18) < self.cooldown_s:
+                return False
+            self.last[species] = now
+            title = f"{label} spotted"
+        elif self.new_today and first:
+            title = f"New today: {label}"
+        else:
+            return False
+        threading.Thread(target=self.post, args=(title, body), daemon=True).start()
         return True
 
     def _post(self, title, body):
@@ -338,11 +349,11 @@ class Visits:
     """Turns per-frame motion into one record per visit."""
 
     def __init__(self, db, classify, end_after, min_score, snapdir, clock=time.time, min_frames=3,
-                 animal=None, animal_min_score=30, animal_sure=50, on_visit=None):
+                 animal=None, animal_sure=50, on_visit=None):
         self.db, self.classify = db, classify
         self.on_visit = on_visit
         self.min_frames = min_frames
-        self.animal, self.animal_min_score, self.animal_sure = animal, animal_min_score, animal_sure
+        self.animal, self.animal_sure = animal, animal_sure
         self.end_after, self.min_score = end_after, min_score
         self.snapdir, self.clock = snapdir, clock
         self.cur = None
@@ -381,15 +392,10 @@ class Visits:
         if v["avotes"]:
             animal = max(v["avotes"], key=v["avotes"].get)
             ascore = v["apeak"][animal][0]
-        # A sure mammal wins first: the bird model only knows birds, so it named the
-        # squirrel "feral pigeon 48%" while the general model said mammal at 56%.
+        # Only a SURE mammal is named, and it wins over a less confident bird: the bird
+        # model only knows birds, so it named the squirrel "feral pigeon 48%" while the
+        # general model said mammal at 56%. Anything weaker stays a bird or "Unknown".
         if animal and ascore >= self.animal_sure and ascore > best_score:
-            use_animal = True
-        elif best_score >= self.min_score:
-            use_animal = False
-        else:
-            use_animal = bool(animal) and ascore >= self.animal_min_score
-        if use_animal:
             label = species = animal
             best_score, background, crop, frame, box = v["apeak"][animal]
         else:
@@ -522,12 +528,12 @@ def main():
     motion = Motion(zone, float(cfg["DIFF"]), int(cfg["MIN_PIXELS"]), float(cfg["MAX_FRACTION"]))
     visits = Visits(db, Classifier(), float(cfg["END_AFTER"]), float(cfg["MIN_SCORE"]), snapdir,
                     min_frames=int(cfg["MIN_FRAMES"]), animal=AnimalClassifier(),
-                    animal_min_score=float(cfg["ANIMAL_MIN_SCORE"]),
                     animal_sure=float(cfg["ANIMAL_SURE"]),
                     on_visit=Notifier(cfg.get("NTFY_TOPIC", ""),
                                       cfg.get("NTFY_SERVER") or "https://ntfy.sh",
                                       [x.strip() for x in cfg["NOTIFY_SPECIES"].split(",") if x.strip()],
-                                      float(cfg["NOTIFY_COOLDOWN_MIN"]) * 60))
+                                      float(cfg["NOTIFY_COOLDOWN_MIN"]) * 60,
+                                      new_today=cfg["NOTIFY_NEW"] == "1"))
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     night = None
     try:

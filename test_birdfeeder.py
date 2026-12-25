@@ -142,11 +142,11 @@ def test_unsure_bird_but_sure_squirrel_is_logged_as_squirrel():
     tmp = tempfile.mkdtemp()
     db = bf.open_db(os.path.join(tmp, "t.db"))
     v = bf.Visits(db, lambda img: ("Passer domesticus", 12, 30), 6, 40, tmp, Clock(),
-                  animal=lambda img: ("Squirrel (or rabbit)", 62), animal_min_score=30)
+                  animal=lambda img: ("Squirrel", 62))
     for _ in range(3):
         v.feed(scene(), (1000, 500, 1030, 530))
     row = v.close()
-    assert row[3:6] == ("Squirrel (or rabbit)", "Squirrel (or rabbit)", 62), row
+    assert row[3:6] == ("Squirrel", "Squirrel", 62), row
 
 
 def test_sure_mammal_beats_a_middling_bird():
@@ -154,13 +154,13 @@ def test_sure_mammal_beats_a_middling_bird():
     tmp = tempfile.mkdtemp()
     db = bf.open_db(os.path.join(tmp, "t.db"))
     v = bf.Visits(db, lambda img: ("Columba livia", 48, 0), 6, 40, tmp, Clock(),
-                  animal=lambda img: ("Squirrel (or rabbit)", 56))
+                  animal=lambda img: ("Squirrel", 56))
     for _ in range(3):
         v.feed(scene(), (1000, 500, 1030, 530))
-    assert v.close()[3] == "Squirrel (or rabbit)"
+    assert v.close()[3] == "Squirrel"
     # ...but the 10:04 great tit (bird 48%, animal 7%) stays a bird.
     v = bf.Visits(db, lambda img: ("Parus major", 48, 0), 6, 40, tmp, Clock(),
-                  animal=lambda img: ("Dog", 7))
+                  animal=lambda img: ("Cat", 7))
     for _ in range(3):
         v.feed(scene(), (1000, 500, 1030, 530))
     assert v.close()[3] == "Great tit"
@@ -181,16 +181,27 @@ def test_confident_bird_beats_animal_and_weak_animal_is_unknown():
     assert v.close()[3] == "Unknown"
 
 
+def test_weak_animal_is_unknown_not_named():
+    # 25 Dec 10:42: great tit, bird 22%, the general model said "dog" 42%.
+    tmp = tempfile.mkdtemp()
+    db = bf.open_db(os.path.join(tmp, "t.db"))
+    v = bf.Visits(db, lambda img: ("Cyanistes caeruleus", 22, 14), 6, 40, tmp, Clock(),
+                  animal=lambda img: ("Cat", 42))
+    for _ in range(3):
+        v.feed(scene(), (1000, 500, 1030, 530))
+    assert v.close()[3] == "Unknown"
+
+
 def test_animal_classes_add_up():
     logits = np.zeros(1001)
-    logits[152:270] = 2.0                        # spread over every dog breed
-    logits[363] = 4.0                            # one strong badger class
-    name, score = bf.best_animal(logits)
-    assert name == "Dog" and score > 40, (name, score)   # 118 x e^2 beats one e^4
+    logits[282:287] = 4.0                        # spread over the five cat classes
+    logits[336] = 5.0                            # one stronger squirrel class
+    assert bf.best_animal(logits)[0] == "Cat"    # 5 x e^4 beats one e^5
     assert all(0 < k < 1001 for k in bf.ANIMAL_CLASSES)
+    assert set(bf.ANIMAL_CLASSES.values()) == {"Cat", "Squirrel", "Rat or mouse"}
     logits = np.zeros(1001)
     logits[[331, 336]] = 5.0                     # rabbit and squirrel pool together
-    assert bf.best_animal(logits)[0] == "Squirrel (or rabbit)"
+    assert bf.best_animal(logits)[0] == "Squirrel"
 
 
 def test_robin_push_once_per_cooldown_and_not_when_unsure():
@@ -210,6 +221,23 @@ def test_robin_push_once_per_cooldown_and_not_when_unsure():
             th.join(1)
     assert sent[0] == ("Robin spotted", "Robin at the feeder, 10:30, 12s, 61% sure"), sent
     assert not bf.Notifier("", "https://ntfy.example", ["Erithacus rubecula"], 0)(robin)
+
+
+def test_first_sighting_of_the_day_is_pushed_once():
+    import threading
+    sent = []
+    n = bf.Notifier("topic", "https://ntfy.example", ["Erithacus rubecula"], 1800, Clock(),
+                    post=lambda t, b: sent.append(t), new_today=True)
+    tit = ("2026-12-25T10:30:00", 12.0, 30, "Great tit", "Parus major", 61.0)
+    assert n(tit)
+    assert not n(tit)                                                     # same day again
+    assert not n(("2026-12-25T10:31:00", 5.0, 9, "Unknown", "Parus major", 20.0))
+    assert n(("2026-12-25T10:32:00", 5.0, 9, "Squirrel", "Squirrel", 82.0))
+    assert n(("2026-12-26T08:00:00", 5.0, 9, "Great tit", "Parus major", 55.0))  # next day
+    for th in threading.enumerate():
+        if th is not threading.current_thread() and th.daemon:
+            th.join(1)
+    assert sent == ["New today: Great tit", "New today: Squirrel", "New today: Great tit"], sent
 
 
 def test_page_renders_and_escapes():
