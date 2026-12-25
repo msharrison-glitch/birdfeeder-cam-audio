@@ -14,7 +14,13 @@ Settings live in `.env` (gitignored): `RTSP_URL`, and optionally `ZONE`, `FPS`,
 (+ `NOTIFY_SPECIES`, `NOTIFY_COOLDOWN_MIN`) for a phone push when a robin is seen (see the
 defaults at the top of `birdfeeder.py`).
 
-Night (infrared, grey picture) is skipped. Visits below `MIN_SCORE`% confidence
+Two boxes are watched: `ZONE` (the feeders) and `GROUND_ZONE` (bark, lawn and patio
+edge, with the feeder box cut out; `GROUND_MIN_PIXELS` is higher because grass moves).
+Each visit records which box it was in. At night (infrared, grey picture) nothing can
+be named, so both boxes log "Night movement" with a picture, and `NOTIFY_NIGHT` sends a
+low-priority push at most every `NIGHT_COOLDOWN_MIN` (30) minutes. `NIGHT=0` skips night.
+
+Visits below `MIN_SCORE`% confidence
 are logged as "Unknown" with the model's best guess alongside, unless Google's general
 MobileNet V2 model names one of this garden's animals (cat, squirrel, or "rat or mouse";
 ImageNet has no rat class, so that one is a guess) at ANIMAL_SURE (50%) or more.

@@ -202,6 +202,9 @@ def test_animal_classes_add_up():
     logits = np.zeros(1001)
     logits[[331, 336]] = 5.0                     # rabbit and squirrel pool together
     assert bf.best_animal(logits)[0] == "Squirrel"
+    logits = np.zeros(1001)
+    logits[358], logits[336] = 4.0, 3.5          # the 15:06 rat: mink first, squirrel second
+    assert bf.best_animal(logits)[0] == "Rat or mouse"
 
 
 def test_robin_push_once_per_cooldown_and_not_when_unsure():
@@ -248,6 +251,87 @@ def test_page_renders_and_escapes():
                " 'a.jpg', 'b.jpg')")
     html = bf.render_page(db, "2026-12-25")
     assert "Feeder visits, 2026-12-25: 1" in html and "&lt;b&gt;x" in html and "<b>x" not in html
+
+
+def test_ground_box_ignores_the_feeder_box_inside_it():
+    ground = (560, 600, 1780, 1075)
+    m = bf.Motion(ground, 28, 300, 0.35, exclude=ZONE)
+    bg = scene()
+    m(bg)
+    assert m(with_bird(bg, 1000, 620)) is None                 # in the feeder box: not ours
+    box = m(with_bird(bg, 1400, 980, size=40))                 # rat at the patio edge
+    assert box is not None and 1395 <= box[0] <= 1405 and 975 <= box[1] <= 985, box
+
+
+def test_ground_visit_is_tagged_and_files_do_not_clash():
+    tmp = tempfile.mkdtemp()
+    db = bf.open_db(os.path.join(tmp, "t.db"))
+    clock = Clock()
+    feeder = bf.Visits(db, lambda img: ("Parus major", 70, 0), 6, 40, tmp, clock, min_frames=1)
+    ground = bf.Visits(db, lambda img: ("Turdus merula", 65, 0), 6, 40, tmp, clock, min_frames=1,
+                       zone="ground")
+    f = scene()
+    feeder.feed(f, (900, 500, 930, 530))
+    ground.feed(f, (1400, 980, 1440, 1020))
+    feeder.close(), ground.close()
+    rows = db.execute("SELECT label, zone, crop FROM visits ORDER BY zone").fetchall()
+    assert [(r[0], r[1]) for r in rows] == [("Great tit", "feeder"), ("Blackbird", "ground")], rows
+    assert rows[0][2] != rows[1][2] and "-ground-" in rows[1][2]
+
+
+def test_night_logs_movement_without_naming_and_keeps_the_biggest_frame():
+    tmp = tempfile.mkdtemp()
+    db = bf.open_db(os.path.join(tmp, "t.db"))
+    clock = Clock()
+    v = bf.Visits(db, None, 6, 40, tmp, clock, zone="ground")
+    grey = np.full((bf.H, bf.W, 3), 90, np.uint8)
+    for size in (20, 60, 30):
+        v.feed(grey, (1400, 980, 1400 + size, 980 + size // 2))
+        clock.t += 0.4
+    clock.t += 7
+    v.feed(grey, None)
+    label, species, score, zone, crop = db.execute(
+        "SELECT label, species, score, zone, crop FROM visits").fetchone()
+    assert (label, species, score, zone) == ("Night movement", "", 0.0, "ground")
+    from PIL import Image
+    assert Image.open(os.path.join(tmp, crop)).size[0] == 96   # 60 px box x 1.6: the biggest
+    v2 = bf.Visits(db, None, 6, 40, tmp, clock)
+    v2.feed(grey, (1, 1, 30, 30))
+    assert v2.close() is None                                  # one frame: flicker
+
+
+def test_old_database_gains_zone_column():
+    import sqlite3
+    tmp = tempfile.mkdtemp()
+    path = os.path.join(tmp, "old.db")
+    old = sqlite3.connect(path)
+    old.execute("""CREATE TABLE visits (id INTEGER PRIMARY KEY, start TEXT, seconds REAL,
+        frames INTEGER, label TEXT, species TEXT, score REAL, background REAL, crop TEXT, full TEXT)""")
+    old.execute("INSERT INTO visits (start, label) VALUES ('2026-12-25T09:00:00', 'Great tit')")
+    old.commit(), old.close()
+    db = bf.open_db(path)
+    assert db.execute("SELECT zone FROM visits").fetchone() == ("feeder",)
+    bf.open_db(path)                                           # second open: no error
+
+
+def test_night_push_is_quiet_and_rationed():
+    import threading
+    sent, clock = [], Clock()
+    n = bf.Notifier("topic", "https://ntfy.example", [], 1800, clock,
+                    post=lambda t, b, quiet=False: sent.append((t, b, quiet)),
+                    new_today=True, night_cooldown_s=1800)
+    mv = ("2026-12-25T02:10:00", 9.0, 20, "Night movement", "", 0.0, 0, "a", "b", "ground")
+    assert n(mv)
+    assert not n(mv)                                           # within 30 min
+    clock.t += 1801
+    assert n(mv)
+    assert not bf.Notifier("topic", "https://ntfy.example", [], 1800, clock,
+                           post=lambda *a: None, new_today=True)(mv)   # night pushes off
+    for th in threading.enumerate():
+        if th is not threading.current_thread() and th.daemon:
+            th.join(1)
+    assert sent[0] == ("Movement at night",
+                       "Movement on the ground at 02:10, 9s. Picture on the feeder page.", True), sent
 
 
 def test_redact():

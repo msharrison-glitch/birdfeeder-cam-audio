@@ -9,7 +9,9 @@ the feeder box -> the moving area is cut out square and given to Google's
 AIY birds model -> one row per visit in birds.db, with the best close-up.
 A web page at http://127.0.0.1:8100 lists the visits.
 
-Night frames (the camera's infrared mode is pure grey) are skipped.
+A second box watches the ground (lawn, bark and patio edge) for animals.
+At night (the camera's infrared mode is pure grey) nothing can be named, so
+both boxes log motion only, with a picture, as "Night movement".
 """
 import argparse
 import csv
@@ -34,7 +36,10 @@ W, H = 1920, 1080
 
 # Tunables; each can be overridden in .env.
 DEFAULTS = {
-    "ZONE": "860,440,1260,750",   # x1,y1,x2,y2 of the watch box, in 1920x1080 pixels
+    "ZONE": "860,440,1260,750",   # x1,y1,x2,y2 of the feeder box, in 1920x1080 pixels
+    "GROUND_ZONE": "560,600,1780,1075",  # bark, lawn and patio edge; the feeder box is cut out; empty = off
+    "GROUND_MIN_PIXELS": "300",   # grass moves in wind, so the ground needs a bigger patch
+    "NIGHT": "1",                 # log motion (no names) in the infrared picture
     "FPS": "3",                   # frames analysed per second
     "DIFF": "28",                 # change in any colour channel that counts as "moved"
     "MIN_PIXELS": "150",          # changed pixels needed to call it motion (a small bird ~600)
@@ -47,6 +52,8 @@ DEFAULTS = {
     "NOTIFY_SPECIES": "Erithacus rubecula",  # comma-separated; a phone push via ntfy when seen
     "NOTIFY_COOLDOWN_MIN": "30",  # at most one push per species in this many minutes
     "NOTIFY_NEW": "1",            # also push the first named sighting of anything each day
+    "NOTIFY_NIGHT": "1",          # a quiet push for movement at night...
+    "NIGHT_COOLDOWN_MIN": "30",   # ...at most once in this many minutes
 }
 
 # The model's labels are scientific names; these are the UK garden regulars, and the
@@ -79,14 +86,18 @@ COMMON = {
 # from MobileNet V2's ImageNet classes. Indices are into its 1001 outputs
 # (0 = background, so ImageNet class N is N+1). Several classes pool into one name.
 # Not listed: dogs (118 pooled breeds made every blur a "dog"), foxes, badgers...
-# ImageNet has NO rat or (animal) mouse class; the nearest small rodents stand in,
-# and rats come at night, which is not watched.
+# ImageNet has NO rat or (animal) mouse class; the nearest small rodents stand in.
+# Rats mostly come at night, when only "Night movement" can be logged.
 ANIMAL_CLASSES = {
     282: "Cat", 283: "Cat", 284: "Cat", 285: "Cat", 286: "Cat",  # tabby, tiger, Persian, Siamese, Egyptian
     # No rabbits here, and at this distance the model calls the squirrel "rabbit"
     # (25 Dec 10:06: rabbit 56%), so rabbit and hare count as squirrel.
     336: "Squirrel", 331: "Squirrel", 332: "Squirrel", 333: "Squirrel",
     334: "Rat or mouse", 339: "Rat or mouse",                     # hamster, guinea pig
+    # A brown rat on the lawn reads as the weasel family (25 Dec 15:06: mink 44%,
+    # fox squirrel 30%), and no weasel, mink, polecat, ferret or otter visits here.
+    357: "Rat or mouse", 358: "Rat or mouse", 359: "Rat or mouse",
+    360: "Rat or mouse", 361: "Rat or mouse",
 }
 
 
@@ -150,8 +161,8 @@ def is_night(frame):
 class Motion:
     """Changed pixels in the zone against a slowly adapting background."""
 
-    def __init__(self, zone, diff, min_pixels, max_fraction):
-        self.zone, self.diff = zone, diff
+    def __init__(self, zone, diff, min_pixels, max_fraction, exclude=None):
+        self.zone, self.diff, self.exclude = zone, diff, exclude
         self.min_pixels, self.max_fraction = min_pixels, max_fraction
         self.bg = None
 
@@ -164,6 +175,9 @@ class Motion:
             self.bg = z
             return None
         mask = np.abs(z - self.bg).max(axis=2) > self.diff
+        if self.exclude:   # another box's area: that box reports it
+            ex1, ey1, ex2, ey2 = self.exclude
+            mask[max(ey1 - y1, 0):max(ey2 - y1, 0), max(ex1 - x1, 0):max(ex2 - x1, 0)] = False
         # Learn slowly where something moved, so a perched bird is not absorbed at once.
         rate = np.where(mask, 0.02, 0.15)[..., None]
         self.bg += (z - self.bg) * rate
@@ -304,19 +318,33 @@ class Notifier:
     the stream never waits."""
 
     def __init__(self, topic, server, species, cooldown_s, clock=time.time, post=None,
-                 new_today=False):
+                 new_today=False, night_cooldown_s=None):
         self.topic, self.server = topic, server.rstrip("/")
         self.species, self.cooldown_s, self.clock = set(species), cooldown_s, clock
         self.new_today = new_today
+        self.night_cooldown_s = night_cooldown_s     # None = no night pushes
         self.last = {}
         self.seen = set()          # (day, label) already announced; resets on restart
         self.post = post or self._post
 
     def __call__(self, row):
         start, seconds, frames, label, species, score = row[:6]
+        zone = row[9] if len(row) > 9 else "feeder"
+        where = "at the feeder" if zone == "feeder" else "on the ground"
         if not self.topic or label == "Unknown":
             return False
-        body = f"{label} at the feeder, {start[11:16]}, {seconds:.0f}s, {score:.0f}% sure"
+        if label == NIGHT_LABEL:
+            if self.night_cooldown_s is None:
+                return False
+            now = self.clock()
+            if now - self.last.get(NIGHT_LABEL, -1e18) < self.night_cooldown_s:
+                return False
+            self.last[NIGHT_LABEL] = now
+            body = f"Movement {where} at {start[11:16]}, {seconds:.0f}s. Picture on the feeder page."
+            threading.Thread(target=self.post, args=("Movement at night", body, True),
+                             daemon=True).start()
+            return True
+        body = f"{label} {where}, {start[11:16]}, {seconds:.0f}s, {score:.0f}% sure"
         first = (start[:10], label) not in self.seen
         self.seen.add((start[:10], label))
         if species in self.species:
@@ -332,11 +360,14 @@ class Notifier:
         threading.Thread(target=self.post, args=(title, body), daemon=True).start()
         return True
 
-    def _post(self, title, body):
+    def _post(self, title, body, quiet=False):
         try:
+            headers = {"Title": title, "Tags": "rat" if quiet else "bird",
+                       "User-Agent": "birdfeeder/1.0"}
+            if quiet:
+                headers["Priority"] = "2"     # low: no sound at 3 a.m.
             req = urllib.request.Request(f"{self.server}/{self.topic}", data=body.encode(),
-                                         headers={"Title": title, "Tags": "bird",
-                                                  "User-Agent": "birdfeeder/1.0"})
+                                         headers=headers)
             urllib.request.urlopen(req, timeout=15).close()
             log(f"pushed: {title}")
         except Exception as e:
@@ -345,12 +376,17 @@ class Notifier:
 
 # ---------------------------------------------------------------- visits
 
+NIGHT_LABEL = "Night movement"
+
+
 class Visits:
-    """Turns per-frame motion into one record per visit."""
+    """Turns per-frame motion into one record per visit, for one box.
+    classify=None is night mode: nothing is named, the biggest sighting is kept."""
 
     def __init__(self, db, classify, end_after, min_score, snapdir, clock=time.time, min_frames=3,
-                 animal=None, animal_sure=50, on_visit=None):
+                 animal=None, animal_sure=50, on_visit=None, zone="feeder"):
         self.db, self.classify = db, classify
+        self.zone = zone
         self.on_visit = on_visit
         self.min_frames = min_frames
         self.animal, self.animal_sure = animal, animal_sure
@@ -360,7 +396,16 @@ class Visits:
 
     def feed(self, frame, box):
         now = self.clock()
-        if box is not None:
+        if box is not None and self.classify is None:
+            if self.cur is None:
+                self.cur = {"start": now, "frames": 0, "area": -1}
+            v = self.cur
+            v["last"] = now
+            v["frames"] += 1
+            area = (box[2] - box[0]) * (box[3] - box[1])
+            if area > v["area"]:
+                v.update(area=area, crop=square_crop(frame, box), frame=frame.copy(), box=box)
+        elif box is not None:
             crop = square_crop(frame, box)
             name, score, background = self.classify(crop)
             if self.cur is None:
@@ -384,6 +429,8 @@ class Visits:
         v, self.cur = self.cur, None
         if v is None or v["frames"] < self.min_frames:
             return None              # nothing, or a flicker: not a visit
+        if self.classify is None:
+            return self._save(v, NIGHT_LABEL, "", 0.0, 0.0, v["crop"], v["frame"], v["box"])
         # The species is the one with most total confidence across the visit,
         # so one lucky frame cannot decide it; its best frame supplies the pictures.
         species = max(v["votes"], key=v["votes"].get)
@@ -400,23 +447,27 @@ class Visits:
             best_score, background, crop, frame, box = v["apeak"][animal]
         else:
             label = COMMON.get(species, species) if best_score >= self.min_score else "Unknown"
+        return self._save(v, label, species, best_score, background, crop, frame, box)
+
+    def _save(self, v, label, species, best_score, background, crop, frame, box):
         stamp = datetime.fromtimestamp(v["start"]).strftime("%Y%m%d-%H%M%S")
         day = stamp[:8]
         os.makedirs(os.path.join(self.snapdir, day), exist_ok=True)
-        crop_rel = f"{day}/{stamp}-crop.jpg"
-        full_rel = f"{day}/{stamp}-full.jpg"
+        tag = "" if self.zone == "feeder" else f"-{self.zone}"   # two boxes can start in one second
+        crop_rel = f"{day}/{stamp}{tag}-crop.jpg"
+        full_rel = f"{day}/{stamp}{tag}-full.jpg"
         crop.save(os.path.join(self.snapdir, crop_rel), quality=90)
         full = Image.fromarray(frame)
         ImageDraw.Draw(full).rectangle(box, outline=(255, 64, 64), width=3)
         full.save(os.path.join(self.snapdir, full_rel), quality=85)
         row = (datetime.fromtimestamp(v["start"]).isoformat(timespec="seconds"),
                round(v["last"] - v["start"], 1), v["frames"], label, species,
-               best_score, background, crop_rel, full_rel)
+               best_score, background, crop_rel, full_rel, self.zone)
         self.db.execute("INSERT INTO visits (start, seconds, frames, label, species, score,"
-                        " background, crop, full) VALUES (?,?,?,?,?,?,?,?,?)", row)
+                        " background, crop, full, zone) VALUES (?,?,?,?,?,?,?,?,?,?)", row)
         self.db.commit()
-        log(f"visit {row[0]} {row[1]:.0f}s {label} ({species} {best_score:.0f}%,"
-            f" background {background:.0f}%)")
+        log(f"visit {row[0]} {row[1]:.0f}s {self.zone}: {label}"
+            + (f" ({species} {best_score:.0f}%, background {background:.0f}%)" if species else ""))
         if self.on_visit is not None:
             self.on_visit(row)
         return row
@@ -427,6 +478,10 @@ def open_db(path):
     db.execute("""CREATE TABLE IF NOT EXISTS visits (
         id INTEGER PRIMARY KEY, start TEXT, seconds REAL, frames INTEGER,
         label TEXT, species TEXT, score REAL, background REAL, crop TEXT, full TEXT)""")
+    cols = [r[1] for r in db.execute("PRAGMA table_info(visits)")]
+    if "zone" not in cols:   # added 25 Dec; every earlier visit was at the feeder
+        db.execute("ALTER TABLE visits ADD COLUMN zone TEXT NOT NULL DEFAULT 'feeder'")
+        db.commit()
     return db
 
 
@@ -441,7 +496,7 @@ nav a{margin-right:12px}"""
 
 
 def render_page(db, day):
-    rows = db.execute("SELECT start, seconds, label, species, score, background, crop, full"
+    rows = db.execute("SELECT start, seconds, label, species, score, background, crop, full, zone"
                       " FROM visits WHERE start LIKE ? ORDER BY start DESC",
                       (f"{day}%",)).fetchall()
     days = [d for (d,) in db.execute(
@@ -457,10 +512,11 @@ def render_page(db, day):
                f"<span><b>{n}</b> {escape(k)}</span>"
                for k, n in sorted(counts.items(), key=lambda kv: -kv[1])) + "</p>",
            "<div class=grid>"]
-    for start, secs, label, species, score, bg, crop, full in rows:
+    for start, secs, label, species, score, bg, crop, full, zone in rows:
+        detail = f" · {escape(species)} {score:.0f}% · bg {bg:.0f}%" if species else ""
         out.append(f'<div class=v><a href="/snap/{escape(full)}"><img src="/snap/{escape(crop)}"></a>'
-                   f"<b>{escape(label)}</b><small>{start[11:]} · {secs:.0f}s · "
-                   f"{escape(species)} {score:.0f}% · bg {bg:.0f}%</small></div>")
+                   f"<b>{escape(label)}</b><small>{start[11:]} · {escape(zone)} · {secs:.0f}s"
+                   f"{detail}</small></div>")
     out.append("</div>")
     return "".join(out)
 
@@ -512,6 +568,7 @@ def main():
     if not url:
         sys.exit("RTSP_URL missing from .env")
     zone = parse_zone(cfg["ZONE"])
+    ground = parse_zone(cfg["GROUND_ZONE"]) if cfg["GROUND_ZONE"].strip() else None
     snapdir = os.path.join(HERE, "snapshots")
     os.makedirs(snapdir, exist_ok=True)
 
@@ -519,36 +576,58 @@ def main():
         frame = next(frames(url, 1))
         img = Image.fromarray(frame)
         ImageDraw.Draw(img).rectangle(zone, outline=(255, 64, 64), width=3)
+        if ground:
+            ImageDraw.Draw(img).rectangle(ground, outline=(255, 200, 0), width=3)
+            ImageDraw.Draw(img).rectangle(zone, outline=(255, 64, 64), width=3)
         img.save(os.path.join(snapdir, "zone.jpg"), quality=90)
         print(os.path.join(snapdir, "zone.jpg"))
         return
 
     db = open_db(os.path.join(HERE, "birds.db"))
     serve(db, snapdir, int(cfg["PORT"]))
-    motion = Motion(zone, float(cfg["DIFF"]), int(cfg["MIN_PIXELS"]), float(cfg["MAX_FRACTION"]))
-    visits = Visits(db, Classifier(), float(cfg["END_AFTER"]), float(cfg["MIN_SCORE"]), snapdir,
-                    min_frames=int(cfg["MIN_FRAMES"]), animal=AnimalClassifier(),
-                    animal_sure=float(cfg["ANIMAL_SURE"]),
-                    on_visit=Notifier(cfg.get("NTFY_TOPIC", ""),
-                                      cfg.get("NTFY_SERVER") or "https://ntfy.sh",
-                                      [x.strip() for x in cfg["NOTIFY_SPECIES"].split(",") if x.strip()],
-                                      float(cfg["NOTIFY_COOLDOWN_MIN"]) * 60,
-                                      new_today=cfg["NOTIFY_NEW"] == "1"))
+    diff, max_frac = float(cfg["DIFF"]), float(cfg["MAX_FRACTION"])
+    boxes = {"feeder": Motion(zone, diff, int(cfg["MIN_PIXELS"]), max_frac)}
+    if ground:
+        boxes["ground"] = Motion(ground, diff, int(cfg["GROUND_MIN_PIXELS"]), max_frac,
+                                  exclude=zone)
+    notify = Notifier(cfg.get("NTFY_TOPIC", ""), cfg.get("NTFY_SERVER") or "https://ntfy.sh",
+                      [x.strip() for x in cfg["NOTIFY_SPECIES"].split(",") if x.strip()],
+                      float(cfg["NOTIFY_COOLDOWN_MIN"]) * 60,
+                      new_today=cfg["NOTIFY_NEW"] == "1",
+                      night_cooldown_s=(float(cfg["NIGHT_COOLDOWN_MIN"]) * 60
+                                        if cfg["NOTIFY_NIGHT"] == "1" else None))
+    common = dict(end_after=float(cfg["END_AFTER"]), min_score=float(cfg["MIN_SCORE"]),
+                  snapdir=snapdir, min_frames=int(cfg["MIN_FRAMES"]), on_visit=notify)
+    bird, animal = Classifier(), AnimalClassifier()
+    day_visits = {k: Visits(db, bird, animal=animal, animal_sure=float(cfg["ANIMAL_SURE"]),
+                            zone=k, **common) for k in boxes}
+    night_visits = {k: Visits(db, None, zone=k, **common) for k in boxes}
+    watch_night = cfg["NIGHT"] == "1"
+
+    def close_all():
+        for v in (*day_visits.values(), *night_visits.values()):
+            v.close()
+
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     night = None
     try:
         for frame in frames(url, float(cfg["FPS"])):
             n = is_night(frame)
             if n != night:
-                log("night (infrared): not watching" if n else "daylight: watching the feeder")
+                log(("night (infrared): logging movement only" if watch_night
+                     else "night (infrared): not watching") if n
+                    else "daylight: watching " + " and ".join(boxes))
                 night = n
-                motion.bg = None
-            if n:
-                visits.close()
+                close_all()
+                for m in boxes.values():
+                    m.bg = None
+            if n and not watch_night:
                 continue
-            visits.feed(frame, motion(frame))
+            visits = night_visits if n else day_visits
+            for k, m in boxes.items():
+                visits[k].feed(frame, m(frame))
     finally:
-        visits.close()
+        close_all()
 
 
 if __name__ == "__main__":
