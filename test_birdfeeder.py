@@ -334,6 +334,25 @@ def test_night_push_is_quiet_and_rationed():
                        "Movement on the ground at 02:10, 9s. Picture on the feeder page.", True), sent
 
 
+def test_no_pushes_outside_the_hours():
+    import threading
+    sent = []
+    n = bf.Notifier("topic", "https://ntfy.example", ["Erithacus rubecula"], 1800, Clock(),
+                    post=lambda t, b, quiet=False: sent.append(t), new_today=True,
+                    night_cooldown_s=1800, hours=bf.parse_hours("07:00-23:00"))
+    assert not n(("2026-12-26T05:06:00", 4.0, 9, "Night movement", "", 0.0))
+    assert not n(("2026-12-26T06:59:00", 5.0, 9, "Robin", "Erithacus rubecula", 70.0))
+    assert not n(("2026-12-26T23:00:00", 5.0, 9, "Great tit", "Parus major", 70.0))
+    assert n(("2026-12-26T07:00:00", 5.0, 9, "Robin", "Erithacus rubecula", 70.0))  # not "seen" at 06:59
+    assert n(("2026-12-26T22:59:00", 5.0, 9, "Great tit", "Parus major", 70.0))
+    for th in threading.enumerate():
+        if th is not threading.current_thread() and th.daemon:
+            th.join(1)
+    assert sent == ["Robin spotted", "New today: Great tit"], sent
+    assert bf.in_hours("23:30", ("22:00", "06:00")) and not bf.in_hours("12:00", ("22:00", "06:00"))
+    assert bf.parse_hours("") is None and bf.parse_hours("junk") is None
+
+
 def test_redact():
     assert bf.redact("rtsp://user:secret@1.2.3.4:554/live0 fail") == "rtsp://***@1.2.3.4:554/live0 fail"
 

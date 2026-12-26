@@ -17,6 +17,7 @@ import argparse
 import csv
 import http.server
 import os
+import re
 import signal
 import sqlite3
 import subprocess
@@ -54,6 +55,7 @@ DEFAULTS = {
     "NOTIFY_NEW": "1",            # also push the first named sighting of anything each day
     "NOTIFY_NIGHT": "1",          # a quiet push for movement at night...
     "NIGHT_COOLDOWN_MIN": "30",   # ...at most once in this many minutes
+    "NOTIFY_HOURS": "07:00-23:00",  # pushes only in these hours (blank = any time)
 }
 
 # The model's labels are scientific names; these are the UK garden regulars, and the
@@ -311,6 +313,20 @@ def best_animal(logits):
 
 # ---------------------------------------------------------------- phone
 
+def parse_hours(text):
+    """"07:00-23:00" -> ("07:00", "23:00"); blank or malformed -> None (any time)."""
+    m = re.fullmatch(r"\s*(\d\d:\d\d)\s*-\s*(\d\d:\d\d)\s*", text or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def in_hours(hm, hours):
+    """Is "HH:MM" inside (start, end)? Start inclusive, end exclusive; wraps midnight."""
+    if not hours:
+        return True
+    start, end = hours
+    return start <= hm < end if start <= end else (hm >= start or hm < end)
+
+
 class Notifier:
     """ntfy push (NTFY_TOPIC in .env; unset = off) when a wanted species is logged
     (once per cooldown), and for the first named sighting of anything each day.
@@ -318,11 +334,12 @@ class Notifier:
     the stream never waits."""
 
     def __init__(self, topic, server, species, cooldown_s, clock=time.time, post=None,
-                 new_today=False, night_cooldown_s=None):
+                 new_today=False, night_cooldown_s=None, hours=None):
         self.topic, self.server = topic, server.rstrip("/")
         self.species, self.cooldown_s, self.clock = set(species), cooldown_s, clock
         self.new_today = new_today
         self.night_cooldown_s = night_cooldown_s     # None = no night pushes
+        self.hours = hours         # ("07:00", "23:00"): nothing outside; None = any time
         self.last = {}
         self.seen = set()          # (day, label) already announced; resets on restart
         self.post = post or self._post
@@ -332,6 +349,10 @@ class Notifier:
         zone = row[9] if len(row) > 9 else "feeder"
         where = "at the feeder" if zone == "feeder" else "on the ground"
         if not self.topic or label == "Unknown":
+            return False
+        # Outside the push hours: say nothing, and do not count it as seen or
+        # start a cooldown, so the first sighting after the hours open still pushes.
+        if not in_hours(start[11:16], self.hours):
             return False
         if label == NIGHT_LABEL:
             if self.night_cooldown_s is None:
@@ -595,7 +616,8 @@ def main():
                       float(cfg["NOTIFY_COOLDOWN_MIN"]) * 60,
                       new_today=cfg["NOTIFY_NEW"] == "1",
                       night_cooldown_s=(float(cfg["NIGHT_COOLDOWN_MIN"]) * 60
-                                        if cfg["NOTIFY_NIGHT"] == "1" else None))
+                                        if cfg["NOTIFY_NIGHT"] == "1" else None),
+                      hours=parse_hours(cfg["NOTIFY_HOURS"]))
     common = dict(end_after=float(cfg["END_AFTER"]), min_score=float(cfg["MIN_SCORE"]),
                   snapdir=snapdir, min_frames=int(cfg["MIN_FRAMES"]), on_visit=notify)
     bird, animal = Classifier(), AnimalClassifier()

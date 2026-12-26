@@ -46,6 +46,7 @@ edge, with the feeder box cut out; `GROUND_MIN_PIXELS` is higher because grass m
 Each visit records which box it was in. At night (infrared, grey picture) nothing can
 be named, so both boxes log "Night movement" with a picture, and `NOTIFY_NIGHT` sends a
 low-priority push at most every `NIGHT_COOLDOWN_MIN` (30) minutes. `NIGHT=0` skips night.
+No push is sent outside `NOTIFY_HOURS` (default `07:00-23:00`; blank = any time).
 
 Visits below `MIN_SCORE`% confidence
 are logged as "Unknown" with the model's best guess alongside, unless Google's general
