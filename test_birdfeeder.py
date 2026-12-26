@@ -353,6 +353,19 @@ def test_no_pushes_outside_the_hours():
     assert bf.parse_hours("") is None and bf.parse_hours("junk") is None
 
 
+def test_night_ignore_boxes():
+    rects = bf.parse_zones(bf.DEFAULTS["NIGHT_IGNORE"])
+    assert len(rects) == 2 and bf.parse_zones("") == []
+    # Real boxes from 26 Dec: the glowing seed tube and red feeder are ignored...
+    assert bf.inside_any((1100, 560, 1170, 690), rects)
+    assert bf.inside_any((948, 530, 982, 603), rects)
+    # ...the rat on the patio and the streak across the lens are not.
+    assert not bf.inside_any((1072, 957, 1156, 990), rects)
+    assert not bf.inside_any((860, 440, 1044, 621), rects)
+    # Something that starts on the tube and moves off it still counts.
+    assert not bf.inside_any((1100, 560, 1230, 690), rects)
+
+
 def test_redact():
     assert bf.redact("rtsp://user:secret@1.2.3.4:554/live0 fail") == "rtsp://***@1.2.3.4:554/live0 fail"
 

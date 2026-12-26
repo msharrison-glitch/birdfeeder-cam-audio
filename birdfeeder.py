@@ -9,7 +9,7 @@ the feeder box -> the moving area is cut out square and given to Google's
 AIY birds model -> one row per visit in birds.db, with the best close-up.
 A web page at http://127.0.0.1:8100 lists the visits.
 
-A second box watches the ground (lawn, bark and patio edge) for animals.
+A second box watches the patio for animals (not the lawn: birds there are too small to name).
 At night (the camera's infrared mode is pure grey) nothing can be named, so
 both boxes log motion only, with a picture, as "Night movement".
 """
@@ -38,9 +38,13 @@ W, H = 1920, 1080
 # Tunables; each can be overridden in .env.
 DEFAULTS = {
     "ZONE": "860,440,1260,750",   # x1,y1,x2,y2 of the feeder box, in 1920x1080 pixels
-    "GROUND_ZONE": "560,600,1780,1075",  # bark, lawn and patio edge; the feeder box is cut out; empty = off
+    "GROUND_ZONE": "840,940,1919,1079",  # the patio (lawn dropped: birds there are too small to name); empty = off
     "GROUND_MIN_PIXELS": "300",   # grass moves in wind, so the ground needs a bigger patch
     "NIGHT": "1",                 # log motion (no names) in the infrared picture
+    # The two feeders glow in infrared and flicker: 107 of 123 night alerts on 25-26 Dec.
+    # At night, movement wholly inside one of these boxes is ignored. ";" between boxes.
+    "NIGHT_IGNORE": "1085,535,1195,705;935,520,995,610",
+    "SWITCH_SETTLE_S": "60",      # ignore movement this long after day/night switches
     "FPS": "3",                   # frames analysed per second
     "DIFF": "28",                 # change in any colour channel that counts as "moved"
     "MIN_PIXELS": "150",          # changed pixels needed to call it motion (a small bird ~600)
@@ -579,6 +583,17 @@ def parse_zone(text):
     return (x1, y1, x2, y2)
 
 
+def parse_zones(text):
+    """Boxes separated by ";" (blank = none)."""
+    return [parse_zone(t) for t in text.split(";") if t.strip()]
+
+
+def inside_any(box, rects):
+    """True if the box lies wholly within one of the rects."""
+    return any(box[0] >= r[0] and box[1] >= r[1] and box[2] <= r[2] and box[3] <= r[3]
+               for r in rects)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--zone-check", action="store_true",
@@ -625,6 +640,8 @@ def main():
                             zone=k, **common) for k in boxes}
     night_visits = {k: Visits(db, None, zone=k, **common) for k in boxes}
     watch_night = cfg["NIGHT"] == "1"
+    night_ignore = parse_zones(cfg["NIGHT_IGNORE"])
+    settle_s = float(cfg["SWITCH_SETTLE_S"])
 
     def close_all():
         for v in (*day_visits.values(), *night_visits.values()):
@@ -632,6 +649,7 @@ def main():
 
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     night = None
+    switched = time.monotonic()
     try:
         for frame in frames(url, float(cfg["FPS"])):
             n = is_night(frame)
@@ -639,15 +657,21 @@ def main():
                 log(("night (infrared): logging movement only" if watch_night
                      else "night (infrared): not watching") if n
                     else "daylight: watching " + " and ".join(boxes))
+                if night is not None:     # a real switch, not the first frame
+                    switched = time.monotonic()
                 night = n
                 close_all()
                 for m in boxes.values():
                     m.bg = None
             if n and not watch_night:
                 continue
+            settling = night is not None and time.monotonic() - switched < settle_s
             visits = night_visits if n else day_visits
             for k, m in boxes.items():
-                visits[k].feed(frame, m(frame))
+                box = m(frame)            # always run, so the background keeps learning
+                if box is not None and (settling or (n and inside_any(box, night_ignore))):
+                    box = None
+                visits[k].feed(frame, box)
     finally:
         close_all()
 

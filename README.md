@@ -10,7 +10,7 @@ account, and no picture leaves the machine.
   with a close-up and the full frame.
 - **Birds:** Google's AIY birds model, limited to a list of UK garden species.
 - **Other animals:** MobileNet V2 names cats, squirrels and rats when it is sure.
-- **Ground and night:** a second box covers the lawn below; in the infrared picture
+- **Ground and night:** a second box covers the patio in front; in the infrared picture
   at night both boxes log "Night movement" with a picture.
 - **Phone alerts (optional):** an ntfy push for chosen species (a robin, say), the
   first sighting of anything each day, and movement at night.
@@ -41,11 +41,14 @@ Settings live in `.env` (gitignored): `RTSP_URL`, and optionally `ZONE`, `FPS`,
 (+ `NOTIFY_SPECIES`, `NOTIFY_COOLDOWN_MIN`) for a phone push when a robin is seen (see the
 defaults at the top of `birdfeeder.py`).
 
-Two boxes are watched: `ZONE` (the feeders) and `GROUND_ZONE` (bark, lawn and patio
-edge, with the feeder box cut out; `GROUND_MIN_PIXELS` is higher because grass moves).
+Two boxes are watched: `ZONE` (the feeders) and `GROUND_ZONE` (the patio; the lawn is left
+out because birds there are too small to name; `GROUND_MIN_PIXELS` is higher for this box).
 Each visit records which box it was in. At night (infrared, grey picture) nothing can
 be named, so both boxes log "Night movement" with a picture, and `NOTIFY_NIGHT` sends a
 low-priority push at most every `NIGHT_COOLDOWN_MIN` (30) minutes. `NIGHT=0` skips night.
+At night, movement wholly inside a `NIGHT_IGNORE` box (the two feeders, which glow and
+flicker in infrared) is ignored, and so is anything in the first `SWITCH_SETTLE_S` (60)
+seconds after the camera switches between day and night.
 No push is sent outside `NOTIFY_HOURS` (default `07:00-23:00`; blank = any time).
 
 Visits below `MIN_SCORE`% confidence
