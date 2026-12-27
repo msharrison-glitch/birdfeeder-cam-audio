@@ -353,8 +353,26 @@ def test_no_pushes_outside_the_hours():
     assert bf.parse_hours("") is None and bf.parse_hours("junk") is None
 
 
+def test_unknown_on_the_seed_tube_is_not_logged():
+    tmp = tempfile.mkdtemp()
+    db = bf.open_db(os.path.join(tmp, "t.db"))
+    quiet = bf.parse_zones(bf.DEFAULTS["FEEDER_BOXES"])
+    tube = (1100, 560, 1170, 690)
+    unsure = bf.Visits(db, lambda img: ("Turdus merula", 5, 60), 6, 40, tmp, Clock(),
+                       min_frames=1, quiet=quiet)
+    unsure.feed(scene(), tube)
+    assert unsure.close() is None                     # the tube swaying: dropped
+    unsure.feed(scene(), tube)
+    unsure.feed(scene(), (1100, 560, 1230, 690))      # moved off the tube: kept
+    assert unsure.close()[3] == "Unknown"
+    sure = bf.Visits(db, lambda img: ("Cyanistes caeruleus", 60, 0), 6, 40, tmp, Clock(),
+                     min_frames=1, quiet=quiet)
+    sure.feed(scene(), tube)
+    assert sure.close()[3] == "Blue tit"              # a named bird on the tube: kept
+
+
 def test_night_ignore_boxes():
-    rects = bf.parse_zones(bf.DEFAULTS["NIGHT_IGNORE"])
+    rects = bf.parse_zones(bf.DEFAULTS["FEEDER_BOXES"])
     assert len(rects) == 2 and bf.parse_zones("") == []
     # Real boxes from 26 Dec: the glowing seed tube and red feeder are ignored...
     assert bf.inside_any((1100, 560, 1170, 690), rects)

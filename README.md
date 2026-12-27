@@ -46,9 +46,10 @@ out because birds there are too small to name; `GROUND_MIN_PIXELS` is higher for
 Each visit records which box it was in. At night (infrared, grey picture) nothing can
 be named, so both boxes log "Night movement" with a picture, and `NOTIFY_NIGHT` sends a
 low-priority push at most every `NIGHT_COOLDOWN_MIN` (30) minutes. `NIGHT=0` skips night.
-At night, movement wholly inside a `NIGHT_IGNORE` box (the two feeders, which glow and
+At night, movement wholly inside a `FEEDER_BOXES` box (the two feeders, which glow and
 flicker in infrared) is ignored, and so is anything in the first `SWITCH_SETTLE_S` (60)
-seconds after the camera switches between day and night.
+seconds after the camera switches between day and night. By day, an "Unknown" that never
+left a feeder box (the seed tube swaying) is not logged; a named bird there still is.
 No push is sent outside `NOTIFY_HOURS` (default `07:00-23:00`; blank = any time).
 
 Visits below `MIN_SCORE`% confidence

@@ -41,9 +41,10 @@ DEFAULTS = {
     "GROUND_ZONE": "840,940,1919,1079",  # the patio (lawn dropped: birds there are too small to name); empty = off
     "GROUND_MIN_PIXELS": "300",   # grass moves in wind, so the ground needs a bigger patch
     "NIGHT": "1",                 # log motion (no names) in the infrared picture
-    # The two feeders glow in infrared and flicker: 107 of 123 night alerts on 25-26 Dec.
-    # At night, movement wholly inside one of these boxes is ignored. ";" between boxes.
-    "NIGHT_IGNORE": "1085,535,1195,705;935,520,995,610",
+    # The two feeders: the seed tube glows in infrared and sways in daylight (107 of 123
+    # night alerts, 210 of 231 daytime "Unknown"s on 26 Dec). Movement wholly inside one
+    # is ignored at night, and a daytime "Unknown" there is not logged. ";" between boxes.
+    "FEEDER_BOXES": "1085,535,1195,705;935,520,995,610",
     "SWITCH_SETTLE_S": "60",      # ignore movement this long after day/night switches
     "FPS": "3",                   # frames analysed per second
     "DIFF": "28",                 # change in any colour channel that counts as "moved"
@@ -409,9 +410,10 @@ class Visits:
     classify=None is night mode: nothing is named, the biggest sighting is kept."""
 
     def __init__(self, db, classify, end_after, min_score, snapdir, clock=time.time, min_frames=3,
-                 animal=None, animal_sure=50, on_visit=None, zone="feeder"):
+                 animal=None, animal_sure=50, on_visit=None, zone="feeder", quiet=()):
         self.db, self.classify = db, classify
         self.zone = zone
+        self.quiet = quiet   # an "Unknown" that never moved outside these boxes is not logged
         self.on_visit = on_visit
         self.min_frames = min_frames
         self.animal, self.animal_sure = animal, animal_sure
@@ -439,6 +441,8 @@ class Visits:
             v = self.cur
             v["last"] = now
             v["frames"] += 1
+            if not inside_any(box, self.quiet):
+                v["outside"] = True
             v["votes"][name] = v["votes"].get(name, 0) + score
             if name not in v["peak"] or score > v["peak"][name][0]:
                 v["peak"][name] = (score, background, crop, frame.copy(), box)
@@ -472,6 +476,10 @@ class Visits:
             best_score, background, crop, frame, box = v["apeak"][animal]
         else:
             label = COMMON.get(species, species) if best_score >= self.min_score else "Unknown"
+        # The seed tube sways and catches the light all day: 210 of 231 "Unknown"
+        # feeder visits on 26 Dec never left a feeder's box. A named bird there is kept.
+        if label == "Unknown" and self.quiet and not v.get("outside"):
+            return None
         return self._save(v, label, species, best_score, background, crop, frame, box)
 
     def _save(self, v, label, species, best_score, background, crop, frame, box):
@@ -636,11 +644,12 @@ def main():
     common = dict(end_after=float(cfg["END_AFTER"]), min_score=float(cfg["MIN_SCORE"]),
                   snapdir=snapdir, min_frames=int(cfg["MIN_FRAMES"]), on_visit=notify)
     bird, animal = Classifier(), AnimalClassifier()
+    feeder_boxes = parse_zones(cfg["FEEDER_BOXES"])
     day_visits = {k: Visits(db, bird, animal=animal, animal_sure=float(cfg["ANIMAL_SURE"]),
-                            zone=k, **common) for k in boxes}
+                            zone=k, quiet=feeder_boxes if k == "feeder" else (),
+                            **common) for k in boxes}
     night_visits = {k: Visits(db, None, zone=k, **common) for k in boxes}
     watch_night = cfg["NIGHT"] == "1"
-    night_ignore = parse_zones(cfg["NIGHT_IGNORE"])
     settle_s = float(cfg["SWITCH_SETTLE_S"])
 
     def close_all():
@@ -669,7 +678,7 @@ def main():
             visits = night_visits if n else day_visits
             for k, m in boxes.items():
                 box = m(frame)            # always run, so the background keeps learning
-                if box is not None and (settling or (n and inside_any(box, night_ignore))):
+                if box is not None and (settling or (n and inside_any(box, feeder_boxes))):
                     box = None
                 visits[k].feed(frame, box)
     finally:
