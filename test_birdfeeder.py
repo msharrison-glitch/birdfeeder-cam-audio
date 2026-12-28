@@ -243,16 +243,6 @@ def test_first_sighting_of_the_day_is_pushed_once():
     assert sent == ["New today: Great tit", "New today: Squirrel", "New today: Great tit"], sent
 
 
-def test_page_renders_and_escapes():
-    tmp = tempfile.mkdtemp()
-    db = bf.open_db(os.path.join(tmp, "t.db"))
-    db.execute("INSERT INTO visits (start, seconds, frames, label, species, score, background,"
-               " crop, full) VALUES ('2026-12-25T08:01:02', 4, 9, '<b>x', 'Sp', 50, 3,"
-               " 'a.jpg', 'b.jpg')")
-    html = bf.render_page(db, "2026-12-25")
-    assert "Feeder visits, 2026-12-25: 1" in html and "&lt;b&gt;x" in html and "<b>x" not in html
-
-
 def test_ground_box_ignores_the_feeder_box_inside_it():
     ground = (560, 600, 1780, 1075)
     m = bf.Motion(ground, 28, 300, 0.35, exclude=ZONE)

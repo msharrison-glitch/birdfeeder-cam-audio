@@ -32,14 +32,27 @@ at the top of `birdfeeder.py` are for one UK garden: edit them for yours.
 ## Running it
 
     ./run.sh                     # start (keeps the Mac awake; lid open, on power). Ctrl+C stops.
-    open http://127.0.0.1:8100   # today's visits; click a picture for the full frame
+    .venv/bin/python review.py   # then open http://127.0.0.1:8100 (see "Reviewing" below)
     .venv/bin/python birdfeeder.py --zone-check   # snapshots/zone.jpg with the watch box drawn
     .venv/bin/python test_birdfeeder.py           # offline tests
 
 Settings live in `.env` (gitignored): `RTSP_URL`, and optionally `ZONE`, `FPS`,
-`DIFF`, `MIN_PIXELS`, `MAX_FRACTION`, `END_AFTER`, `MIN_SCORE`, `PORT`, and `NTFY_TOPIC`
+`DIFF`, `MIN_PIXELS`, `MAX_FRACTION`, `END_AFTER`, `MIN_SCORE`, and `NTFY_TOPIC`
 (+ `NOTIFY_SPECIES`, `NOTIFY_COOLDOWN_MIN`) for a phone push when a robin is seen (see the
 defaults at the top of `birdfeeder.py`).
+
+## Reviewing
+
+`review.py` serves a page at http://127.0.0.1:8100: pick a day, see the counts by
+species, the photos (click one for the full frame), and that morning's dawn chorus.
+Unknowns and night movement are hidden unless you ask for them. A wrong name can be
+corrected on its photo, or marked "Not an animal"; corrections are kept in their own
+table in `birds.db` (the logged rows are never changed) and the counts use them.
+`REVIEW_BIND=0.0.0.0` in `.env` opens it to the home network (there is no password).
+
+`start.sh` starts the logger, the daily dawn recording and the review page, skipping any
+already running. On macOS it is run at login by a small app (`start.sh --wait`): a
+background job only gets access to the home network through an app.
 
 Two boxes are watched: `ZONE` (the feeders) and `GROUND_ZONE` (the patio; the lawn is left
 out because birds there are too small to name; `GROUND_MIN_PIXELS` is higher for this box).

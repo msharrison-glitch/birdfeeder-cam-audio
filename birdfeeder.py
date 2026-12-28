@@ -7,7 +7,7 @@
 Pipeline: ffmpeg decodes the stream at a few frames a second -> motion inside
 the feeder box -> the moving area is cut out square and given to Google's
 AIY birds model -> one row per visit in birds.db, with the best close-up.
-A web page at http://127.0.0.1:8100 lists the visits.
+review.py serves a page for reviewing and correcting them.
 
 A second box watches the patio for animals (not the lawn: birds there are too small to name).
 At night (the camera's infrared mode is pure grey) nothing can be named, so
@@ -15,7 +15,6 @@ both boxes log motion only, with a picture, as "Night movement".
 """
 import argparse
 import csv
-import http.server
 import os
 import re
 import signal
@@ -24,10 +23,8 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 import urllib.request
 from datetime import datetime
-from html import escape
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -54,7 +51,6 @@ DEFAULTS = {
     "MIN_SCORE": "40",            # % below which a visit is logged as "unknown bird"
     "ANIMAL_SURE": "50",          # % the general model needs to name a mammal (and beat the bird answer)
     "MIN_FRAMES": "3",            # frames with motion needed to log a visit (fewer = flicker)
-    "PORT": "8100",
     "NOTIFY_SPECIES": "Erithacus rubecula",  # comma-separated; a phone push via ntfy when seen
     "NOTIFY_COOLDOWN_MIN": "30",  # at most one push per species in this many minutes
     "NOTIFY_NEW": "1",            # also push the first named sighting of anything each day
@@ -518,72 +514,6 @@ def open_db(path):
     return db
 
 
-# ---------------------------------------------------------------- web page
-
-PAGE_CSS = """body{font:15px system-ui;margin:20px;background:#f6f6f4;color:#222}
-h1{font-size:22px}.counts span{display:inline-block;margin:0 14px 6px 0}
-.grid{display:flex;flex-wrap:wrap;gap:12px}.v{background:#fff;border-radius:8px;
-padding:8px;width:190px;box-shadow:0 1px 3px #0002}.v img{width:190px;height:190px;
-object-fit:cover;border-radius:4px}.v b{display:block;margin-top:4px}.v small{color:#666}
-nav a{margin-right:12px}"""
-
-
-def render_page(db, day):
-    rows = db.execute("SELECT start, seconds, label, species, score, background, crop, full, zone"
-                      " FROM visits WHERE start LIKE ? ORDER BY start DESC",
-                      (f"{day}%",)).fetchall()
-    days = [d for (d,) in db.execute(
-        "SELECT DISTINCT substr(start,1,10) FROM visits ORDER BY 1 DESC LIMIT 14")]
-    counts = {}
-    for r in rows:
-        counts[r[2]] = counts.get(r[2], 0) + 1
-    out = [f"<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=60>"
-           f"<title>Feeder {day}</title><style>{PAGE_CSS}</style>",
-           f"<h1>Feeder visits, {escape(day)}: {len(rows)}</h1>",
-           "<nav>" + "".join(f'<a href="/?day={d}">{d}</a>' for d in days) + "</nav>",
-           '<p class=counts>' + "".join(
-               f"<span><b>{n}</b> {escape(k)}</span>"
-               for k, n in sorted(counts.items(), key=lambda kv: -kv[1])) + "</p>",
-           "<div class=grid>"]
-    for start, secs, label, species, score, bg, crop, full, zone in rows:
-        detail = f" · {escape(species)} {score:.0f}% · bg {bg:.0f}%" if species else ""
-        out.append(f'<div class=v><a href="/snap/{escape(full)}"><img src="/snap/{escape(crop)}"></a>'
-                   f"<b>{escape(label)}</b><small>{start[11:]} · {escape(zone)} · {secs:.0f}s"
-                   f"{detail}</small></div>")
-    out.append("</div>")
-    return "".join(out)
-
-
-def serve(db, snapdir, port):
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            url = urllib.parse.urlparse(self.path)
-            if url.path.startswith("/snap/"):
-                rel = urllib.parse.unquote(url.path[6:])
-                path = os.path.realpath(os.path.join(snapdir, rel))
-                if not path.startswith(os.path.realpath(snapdir) + os.sep) or not os.path.isfile(path):
-                    return self.send_error(404)
-                body, ctype = open(path, "rb").read(), "image/jpeg"
-            elif url.path == "/":
-                q = urllib.parse.parse_qs(url.query)
-                day = q.get("day", [datetime.now().strftime("%Y-%m-%d")])[0][:10]
-                body, ctype = render_page(db, day).encode(), "text/html; charset=utf-8"
-            else:
-                return self.send_error(404)
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *a):
-            pass
-
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log(f"page at http://127.0.0.1:{port}")
-
-
 # ---------------------------------------------------------------- main
 
 def parse_zone(text):
@@ -628,7 +558,6 @@ def main():
         return
 
     db = open_db(os.path.join(HERE, "birds.db"))
-    serve(db, snapdir, int(cfg["PORT"]))
     diff, max_frac = float(cfg["DIFF"]), float(cfg["MAX_FRACTION"])
     boxes = {"feeder": Motion(zone, diff, int(cfg["MIN_PIXELS"]), max_frac)}
     if ground:

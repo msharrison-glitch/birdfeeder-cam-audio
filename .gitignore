@@ -8,3 +8,4 @@ __pycache__/
 audio/
 model/birdnet/
 start.log
+review.log
