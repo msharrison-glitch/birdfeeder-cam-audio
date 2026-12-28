@@ -62,9 +62,10 @@ DEFAULTS = {
 # The model's labels are scientific names; these are the UK garden regulars, and the
 # ONLY species it may answer with (it is worldwide and otherwise happily says
 # "mourning dove" or "ring-billed gull"). Names must match labels.csv exactly.
+# No collared dove or feral pigeon: none visit this garden, and the owner's
+# corrections (25-28 Dec) showed every one of 17 checked was a woodpigeon (or the rat).
 COMMON = {
-    "Columba palumbus": "Woodpigeon", "Streptopelia decaocto": "Collared dove",
-    "Columba livia": "Feral pigeon",
+    "Columba palumbus": "Woodpigeon",
     "Erithacus rubecula": "Robin", "Turdus merula": "Blackbird",
     "Turdus philomelos": "Song thrush", "Turdus viscivorus": "Mistle thrush",
     "Cyanistes caeruleus": "Blue tit", "Parus major": "Great tit",

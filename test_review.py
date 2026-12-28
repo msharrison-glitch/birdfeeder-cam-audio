@@ -85,6 +85,16 @@ review.correct(db, dove, "")
 page = review.render(db, "2026-12-26", audio=audio)
 check("undo restores the logged name", "Collared dove <b>1</b>" in page)
 
+check("a named sighting offers a Right button", "&#10003; Right</button>" in page)
+wp = db.execute("SELECT id FROM visits WHERE label = 'Woodpigeon'").fetchone()[0]
+review.correct(db, wp, "Woodpigeon")
+page = review.render(db, "2026-12-26", audio=audio)
+card = page[page.index(f"id=v{wp}>"):]
+card = card[:card.index("</div></div>") if "</div></div>" in card else 2000]
+check("confirming shows a tick, not a correction",
+      "&#10003; confirmed" in card and "logged as" not in card and "fixed" not in card[:400])
+check("and the count is unchanged", "Woodpigeon <b>1</b>" in page)
+
 page = review.render(db, "2026-12-26", only="Woodpigeon", audio=audio)
 check("a species chip filters the photos", "Sightings (1)" in page)
 

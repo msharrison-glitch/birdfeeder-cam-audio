@@ -6,7 +6,8 @@
 Pick a day, see the counts by species, the photos, and that morning's dawn chorus
 (BirdNET, from audio/*.txt). A wrong name can be corrected on the photo: corrections
 go in their own table in birds.db (the logger's rows are never changed), and the
-counts use them. Unknowns and night movement are hidden unless asked for.
+counts use them. "Right" marks a name as checked and correct, so accuracy can
+be measured, not guessed from silence. Unknowns and night movement are hidden unless asked for.
 
 Settings in .env: REVIEW_PORT (8100), REVIEW_BIND (127.0.0.1; 0.0.0.0 to open
 it from a phone on the home network -- there is no password).
@@ -130,7 +131,8 @@ select{font:inherit;padding:3px 6px;border-radius:6px;border:1px solid var(--lin
 .v img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px;display:block;background:#ddd}
 .v .n{font-weight:600;margin-top:6px}.v .n.fixed{color:var(--fix)}
 .v small{display:block;color:var(--muted);font-size:12.5px}
-.v s{color:var(--muted)}
+.v s{color:var(--muted)}.v small.ok{color:var(--accent);font-weight:600}
+.v button.ok{color:var(--accent);font-weight:600}
 .v form{display:flex;gap:4px;margin-top:6px}
 .v input{flex:1;min-width:0;font:inherit;font-size:13px;padding:3px 6px;border:1px solid var(--line);border-radius:6px}
 .v button{font:inherit;font-size:12.5px;padding:3px 8px;border:1px solid var(--line);border-radius:6px;background:#f2f1ec;cursor:pointer}
@@ -218,15 +220,19 @@ def render(db, day, zone="", show_all=False, only="", audio=AUDIO):
     for v in shown:
         guess = (f" &middot; model {escape(v['species'])} {v['score']:.0f}%"
                  if v["species"] else "")
-        was = (f"<small>logged as <s>{escape(v['label'])}</s></small>" if v["fixed"] else "")
+        confirmed = v["fixed"] == v["label"]
+        was = ("<small class=ok>&#10003; confirmed</small>" if confirmed else
+               f"<small>logged as <s>{escape(v['label'])}</s></small>" if v["fixed"] else "")
         undo = (f"<button name=label value=''>Undo</button>" if v["fixed"] else "")
-        quick = "" if v["name"] == NOT_ANIMAL else (
-            f"<button name=label value='{NOT_ANIMAL}'>{NOT_ANIMAL}</button>")
+        right = ("" if v["fixed"] or v["label"] in HIDDEN else
+                 f"<button name=label value='{escape(v['label'])}' class=ok>&#10003; Right</button>")
+        quick = right + ("" if v["name"] == NOT_ANIMAL else
+                         f"<button name=label value='{NOT_ANIMAL}'>{NOT_ANIMAL}</button>")
         out.append(
             f"<div class=v id=v{v['id']}>"
             f"<a href='/snap/{escape(urllib.parse.quote(v['full']))}' target=_blank>"
             f"<img loading=lazy src='/snap/{escape(urllib.parse.quote(v['crop']))}' alt=''></a>"
-            f"<div class='n{' fixed' if v['fixed'] else ''}'>{escape(v['name'])}</div>{was}"
+            f"<div class='n{' fixed' if v['fixed'] and not confirmed else ''}'>{escape(v['name'])}</div>{was}"
             f"<small>{v['start'][11:16]} &middot; {PLACES.get(v['zone'], escape(v['zone']))}"
             f" &middot; {v['seconds']:.0f}s{guess}</small>"
             f"<form method=post action=/correct>"
