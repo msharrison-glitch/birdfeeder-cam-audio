@@ -23,8 +23,9 @@ import subprocess
 import sys
 import threading
 import time
+import math
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -56,7 +57,9 @@ DEFAULTS = {
     "NOTIFY_NEW": "1",            # also push the first named sighting of anything each day
     "NOTIFY_NIGHT": "1",          # a quiet push for movement at night...
     "NIGHT_COOLDOWN_MIN": "30",   # ...at most once in this many minutes
-    "NOTIFY_HOURS": "07:00-23:00",  # pushes only in these hours (blank = any time)
+    "NOTIFY_HOURS": "08:00-sunset",  # pushes only in these hours (blank = any time);
+                                     # "sunrise"/"sunset" need SUN_LAT and SUN_LON in .env
+    "SUN_LAT": "", "SUN_LON": "",    # rough location for sunrise/sunset (city level is plenty)
 }
 
 # The model's labels are scientific names; these are the UK garden regulars, and the
@@ -103,6 +106,16 @@ ANIMAL_CLASSES = {
     357: "Rat or mouse", 358: "Rat or mouse", 359: "Rat or mouse",
     360: "Rat or mouse", 361: "Rat or mouse",
 }
+
+
+def sun_location(cfg):
+    """(lat, lon) from SUN_LAT/SUN_LON, else BIRDNET_LAT/LON; None if neither is set."""
+    for a, b in (("SUN_LAT", "SUN_LON"), ("BIRDNET_LAT", "BIRDNET_LON")):
+        try:
+            return float(cfg[a]), float(cfg[b])
+        except (KeyError, ValueError):
+            pass
+    return None
 
 
 def load_env():
@@ -315,10 +328,50 @@ def best_animal(logits):
 
 # ---------------------------------------------------------------- phone
 
+_HM = r"(\d\d:\d\d|sunrise|sunset)"
+
+
 def parse_hours(text):
-    """"07:00-23:00" -> ("07:00", "23:00"); blank or malformed -> None (any time)."""
-    m = re.fullmatch(r"\s*(\d\d:\d\d)\s*-\s*(\d\d:\d\d)\s*", text or "")
+    """"07:00-23:00" -> ("07:00", "23:00"); either end may be "sunrise" or "sunset",
+    resolved each day by resolve_hours. Blank or malformed -> None (any time)."""
+    m = re.fullmatch(r"\s*" + _HM + r"\s*-\s*" + _HM + r"\s*", (text or "").lower())
     return (m.group(1), m.group(2)) if m else None
+
+
+def sun_time(day, lat, lon, rising):
+    """Local "HH:MM" of sunrise or sunset on date `day` (the standard almanac
+    method, good to a minute or two). None if the sun does not rise or set."""
+    n = day.timetuple().tm_yday
+    lng_hour = lon / 15
+    t = n + ((6 if rising else 18) - lng_hour) / 24
+    m = 0.9856 * t - 3.289
+    sin, cos, rad, deg = math.sin, math.cos, math.radians, math.degrees
+    lon_sun = (m + 1.916 * sin(rad(m)) + 0.020 * sin(rad(2 * m)) + 282.634) % 360
+    ra = deg(math.atan(0.91764 * math.tan(rad(lon_sun)))) % 360
+    ra = (ra + (math.floor(lon_sun / 90) - math.floor(ra / 90)) * 90) / 15
+    sin_dec = 0.39782 * sin(rad(lon_sun))
+    cos_dec = cos(math.asin(sin_dec))
+    cos_h = (cos(rad(90.833)) - sin_dec * sin(rad(lat))) / (cos_dec * cos(rad(lat)))
+    if not -1 <= cos_h <= 1:
+        return None
+    h = (360 - deg(math.acos(cos_h)) if rising else deg(math.acos(cos_h))) / 15
+    ut = (h + ra - 0.06571 * t - 6.622 - lng_hour) % 24
+    utc = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(hours=ut)
+    return utc.astimezone().strftime("%H:%M")
+
+
+def resolve_hours(hours, day, loc):
+    """Turn "sunrise"/"sunset" in parsed hours into that day's "HH:MM".
+    With no location (or no sunset), fall back to 07:00 / 18:00."""
+    if not hours:
+        return hours
+    out = []
+    for v in hours:
+        if v in ("sunrise", "sunset"):
+            t = sun_time(day, *loc, rising=v == "sunrise") if loc else None
+            v = t or ("07:00" if v == "sunrise" else "18:00")
+        out.append(v)
+    return tuple(out)
 
 
 def in_hours(hm, hours):
@@ -336,12 +389,13 @@ class Notifier:
     the stream never waits."""
 
     def __init__(self, topic, server, species, cooldown_s, clock=time.time, post=None,
-                 new_today=False, night_cooldown_s=None, hours=None):
+                 new_today=False, night_cooldown_s=None, hours=None, loc=None):
         self.topic, self.server = topic, server.rstrip("/")
         self.species, self.cooldown_s, self.clock = set(species), cooldown_s, clock
         self.new_today = new_today
         self.night_cooldown_s = night_cooldown_s     # None = no night pushes
         self.hours = hours         # ("07:00", "23:00"): nothing outside; None = any time
+        self.loc = loc             # (lat, lon) for "sunrise"/"sunset" in hours
         self.last = {}
         self.seen = set()          # (day, label) already announced; resets on restart
         self.post = post or self._post
@@ -354,7 +408,8 @@ class Notifier:
             return False
         # Outside the push hours: say nothing, and do not count it as seen or
         # start a cooldown, so the first sighting after the hours open still pushes.
-        if not in_hours(start[11:16], self.hours):
+        day = datetime.strptime(start[:10], "%Y-%m-%d").date()
+        if not in_hours(start[11:16], resolve_hours(self.hours, day, self.loc)):
             return False
         if label == NIGHT_LABEL:
             if self.night_cooldown_s is None:
@@ -570,7 +625,7 @@ def main():
                       new_today=cfg["NOTIFY_NEW"] == "1",
                       night_cooldown_s=(float(cfg["NIGHT_COOLDOWN_MIN"]) * 60
                                         if cfg["NOTIFY_NIGHT"] == "1" else None),
-                      hours=parse_hours(cfg["NOTIFY_HOURS"]))
+                      hours=parse_hours(cfg["NOTIFY_HOURS"]), loc=sun_location(cfg))
     common = dict(end_after=float(cfg["END_AFTER"]), min_score=float(cfg["MIN_SCORE"]),
                   snapdir=snapdir, min_frames=int(cfg["MIN_FRAMES"]), on_visit=notify)
     bird, animal = Classifier(), AnimalClassifier()

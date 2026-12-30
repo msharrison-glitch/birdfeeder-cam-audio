@@ -343,6 +343,28 @@ def test_no_pushes_outside_the_hours():
     assert bf.parse_hours("") is None and bf.parse_hours("junk") is None
 
 
+def test_sunset_hours():
+    from datetime import date
+    leeds = (53.8, -1.55)
+    winter = bf.sun_time(date(2026, 12, 30), *leeds, rising=False)
+    summer = bf.sun_time(date(2026, 6, 21), *leeds, rising=False)   # BST
+    assert "15:45" <= winter <= "15:55", winter
+    assert "21:35" <= summer <= "21:50", summer
+    assert "08:15" <= bf.sun_time(date(2026, 12, 30), *leeds, rising=True) <= "08:30"
+    h = bf.parse_hours("08:00-sunset")
+    assert h == ("08:00", "sunset")
+    assert bf.resolve_hours(h, date(2026, 12, 30), leeds) == ("08:00", winter)
+    assert bf.resolve_hours(h, date(2026, 12, 30), None) == ("08:00", "18:00")
+    assert bf.sun_location({"SUN_LAT": "", "SUN_LON": ""}) is None
+    assert bf.sun_location({"SUN_LAT": "", "SUN_LON": "", "BIRDNET_LAT": "1", "BIRDNET_LON": "2"}) == (1.0, 2.0)
+    sent = []
+    n = bf.Notifier("topic", "https://ntfy.example", ["Erithacus rubecula"], 0, Clock(),
+                    post=lambda t, b, quiet=False: sent.append(t), hours=h, loc=leeds)
+    robin = lambda hm: ("2026-12-30 " + hm + ":00", 5, 9, "Robin", "Erithacus rubecula", 90)
+    assert not n(robin("07:59")) and not n(robin("16:10"))
+    assert n(robin("12:00"))
+
+
 def test_unknown_on_the_seed_tube_is_not_logged():
     tmp = tempfile.mkdtemp()
     db = bf.open_db(os.path.join(tmp, "t.db"))
