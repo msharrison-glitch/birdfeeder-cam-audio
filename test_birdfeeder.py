@@ -400,6 +400,28 @@ def test_redact():
     assert bf.redact("rtsp://user:secret@1.2.3.4:554/live0 fail") == "rtsp://***@1.2.3.4:554/live0 fail"
 
 
+def test_stalled_stream_is_reopened():
+    # A fake ffmpeg that sends one frame and then hangs, as a camera dropping off Wi-Fi does.
+    import stat, time
+    d = tempfile.mkdtemp()
+    fake = os.path.join(d, "ffmpeg")
+    with open(fake, "w") as f:
+        f.write("#!/usr/bin/env python3\nimport sys, time\n"
+                f"sys.stdout.buffer.write(bytes({bf.W * bf.H * 3})); sys.stdout.flush()\n"
+                "time.sleep(600)\n")
+    os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+    path, os.environ["PATH"] = os.environ["PATH"], d + os.pathsep + os.environ["PATH"]
+    try:
+        gen = bf.frames("rtsp://x", 1, stall=2, retry=0)
+        t0 = time.time()
+        next(gen)
+        next(gen)  # only arrives if the hung ffmpeg was killed and a new one started
+        assert 1.5 < time.time() - t0 < 10, time.time() - t0
+        gen.close()
+    finally:
+        os.environ["PATH"] = path
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in list(globals().items()):

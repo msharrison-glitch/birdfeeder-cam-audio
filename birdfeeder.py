@@ -142,8 +142,16 @@ def redact(text):
 
 # ---------------------------------------------------------------- frames
 
-def frames(url, fps):
-    """Yield RGB frames (H, W, 3) from the stream; reconnects forever."""
+STALL = 30  # seconds without a frame before ffmpeg is killed and the stream reopened
+
+
+def frames(url, fps, stall=STALL, retry=10):
+    """Yield RGB frames (H, W, 3) from the stream; reconnects forever.
+
+    A camera that drops off Wi-Fi can leave ffmpeg waiting on a dead connection
+    for hours, ignoring SIGTERM, so a watchdog kills it once no frame has
+    arrived for `stall` seconds.
+    """
     size = W * H * 3
     while True:
         cmd = ["ffmpeg", "-v", "error", "-rtsp_transport", "tcp", "-i", url,
@@ -153,18 +161,33 @@ def frames(url, fps):
         except FileNotFoundError:
             sys.exit("ffmpeg not found: brew install ffmpeg")
         log("stream connected")
+        last, stalled = [time.time()], threading.Event()
+
+        def watchdog():
+            while proc.poll() is None:
+                if time.time() - last[0] > stall:
+                    stalled.set()
+                    proc.kill()
+                    return
+                time.sleep(1)
+
+        threading.Thread(target=watchdog, daemon=True).start()
         try:
             while True:
+                last[0] = time.time()  # time spent by the caller between frames does not count
                 buf = proc.stdout.read(size)
                 if len(buf) < size:
                     break
+                last[0] = time.time()
                 yield np.frombuffer(buf, np.uint8).reshape(H, W, 3)
         finally:
             proc.kill()
             err = proc.stderr.read().decode(errors="replace").strip()
             proc.wait()
-        log("stream ended" + (f": {redact(err)[-300:]}" if err else "") + "; retrying in 10 s")
-        time.sleep(10)
+        if stalled.is_set():
+            err = f"no picture for {stall} s"
+        log("stream ended" + (f": {redact(err)[-300:]}" if err else "") + f"; retrying in {retry} s")
+        time.sleep(retry)
 
 
 def is_night(frame):
